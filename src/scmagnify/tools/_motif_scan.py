@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Literal
 
 import MOODS.scan
 import MOODS.tools
-import numpy as np
 import pandas as pd
 from anndata import AnnData
 from deprecated import deprecated
@@ -135,7 +134,7 @@ def _add_peak_info(
                     "start": start,
                     "end": end,
                     "width": width,
-                    "GC_bin": gc_content,
+                    "GC": gc_content,
                     "N": n_content,
                 }
             )
@@ -911,11 +910,8 @@ def match_motif(
         n_peaks = len(peak_selected)
 
         # Compute background distribution
-        seq = ""
         if background == "subject":
-            for i in range(len(peak_selected)):
-                seq += sequences_list[i]
-            _bg = MOODS.tools.bg_from_sequence_dna(seq, 0)
+            _bg = MOODS.tools.bg_from_sequence_dna("".join(sequences_list), 0)
         elif background == "genome":
             _bg = MOODS.tools.flat_bg(4)
         else:
@@ -934,29 +930,38 @@ def match_motif(
 
         scanner = MOODS.scan.Scanner(7)
         scanner.set_motifs(matrices=matrices, bg=_bg, thresholds=thresholds)
-        motif_score = np.zeros(shape=(n_peaks, n_motifs), dtype=np.float64)
 
-        for i in range(len(sequences_list)):
-            results = scanner.scan(sequences_list[i])
+        motif2factors_str = [_list_to_str(factors) for factors in motif2factors]
+        out_motif_ids: list[str] = []
+        out_factors: list[str] = []
+        out_seqnames: list[str] = []
+        out_scores: list[float] = []
+
+        for i, seq_str in enumerate(sequences_list):
+            results = scanner.scan(seq_str)
+            peak_name = peak_selected[i]
             for j in range(n_motifs):
                 if len(results[j]) > 0:
                     score = sum(rs.score for rs in results[j])
-                    motif_score[i, j] = score
                 elif len(results[j + n_motifs]) > 0:
                     score = sum(rs.score for rs in results[j + n_motifs])
-                    motif_score[i, j] = score
+                else:
+                    continue
+                if score > threshold:
+                    out_motif_ids.append(motif_names[j])
+                    out_factors.append(motif2factors_str[j])
+                    out_seqnames.append(peak_name)
+                    out_scores.append(score)
             progress.update(task3, advance=1)
 
-    motif_score_df = pd.DataFrame(motif_score.T, columns=peak_selected, index=motif_names)
-    motif_score_df.insert(0, "motif2factors", motif2factors)
-    motif_score_df["motif_id"] = motif_names
-    motif_score_df.reset_index(drop=True, inplace=True)
-    motif_score_df = motif_score_df.melt(id_vars=["motif_id", "motif2factors"], var_name="seqname", value_name="score")
-    motif_score_df = motif_score_df[motif_score_df["score"] > threshold]
-
-    motif_score_df["motif2factors"] = [_list_to_str(factors) for factors in motif_score_df["motif2factors"]]
-
-    motif_score_df.reset_index(drop=True, inplace=True)
+    motif_score_df = pd.DataFrame(
+        {
+            "motif_id": out_motif_ids,
+            "motif2factors": out_factors,
+            "seqname": out_seqnames,
+            "score": out_scores,
+        }
+    )
 
     data.uns["motif_scan"] = {
         "params": {
@@ -1342,23 +1347,36 @@ class MotifScanner:
             scanner = MOODS.scan.Scanner(7)
 
             scanner.set_motifs(matrices=matrices, bg=_bg, thresholds=thresholds)
-            motif_score = np.zeros(shape=(n_peaks, n_motifs), dtype=np.float64)
+            motif2factors_str = [_list_to_str(f) for f in motif2factors]
+            out_motif_ids: list[str] = []
+            out_factors: list[str] = []
+            out_seqnames: list[str] = []
+            out_scores: list[float] = []
 
             for i, seq in enumerate(sequences_list):
                 results = scanner.scan(seq)
+                peak_name = peak_selected[i]
                 for j in range(n_motifs):
-                    score = sum(rs.score for rs in results[j]) + sum(rs.score for rs in results[j + n_motifs])
-                    motif_score[i, j] = score
+                    r_fwd = results[j]
+                    r_rev = results[j + n_motifs]
+                    if not r_fwd and not r_rev:
+                        continue
+                    score = sum(rs.score for rs in r_fwd) + sum(rs.score for rs in r_rev)
+                    if score > threshold:
+                        out_motif_ids.append(motif_names[j])
+                        out_factors.append(motif2factors_str[j])
+                        out_seqnames.append(peak_name)
+                        out_scores.append(score)
                 progress.update(task2, advance=1)
 
-        # Process and save results
-        df = pd.DataFrame(motif_score.T, columns=peak_selected, index=motif_names)
-        df.insert(0, "motif2factors", motif2factors)
-        df["motif_id"] = motif_names
-        df = df.melt(id_vars=["motif_id", "motif2factors"], var_name="seqname", value_name="score")
-        df = df[df["score"] > threshold]
-        df["motif2factors"] = [_list_to_str(f) for f in df["motif2factors"]]
-        df.reset_index(drop=True, inplace=True)
+        df = pd.DataFrame(
+            {
+                "motif_id": out_motif_ids,
+                "motif2factors": out_factors,
+                "seqname": out_seqnames,
+                "score": out_scores,
+            }
+        )
 
         data.uns["motif_scan"] = {
             "params": {

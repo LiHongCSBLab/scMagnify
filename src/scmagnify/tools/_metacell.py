@@ -6,14 +6,14 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import scanpy as sc
+from anndata import AnnData
 from mudata import MuData
 from scipy.sparse import csr_matrix
 
 from scmagnify import logging as logg
-from scmagnify.utils import _get_data_modal, d
+from scmagnify.utils import _get_data_modal, _to_dense, d
 
 if TYPE_CHECKING:
-    from anndata import AnnData
     from mudata import MuData
 
 __all__ = ["build_metacells_SEACells", "build_metacells"]
@@ -478,9 +478,9 @@ def build_metacells(
         degree = connectivities.sum(axis=0)
 
         print("Using KNN graph to pool data...")
-        rna_pool = _pooling(rna_batch_adata.raw.X.toarray(), connectivities, degree)
+        rna_pool = _pooling(_to_dense(rna_batch_adata.X), connectivities, degree)
         rna_pool = pd.DataFrame(rna_pool, index=rna_batch_adata.obs_names, columns=rna_batch_adata.var_names)
-        atac_pool = _pooling(atac_batch_adata.raw.X.toarray(), connectivities, degree)
+        atac_pool = _pooling(_to_dense(atac_batch_adata.X), connectivities, degree)
         atac_pool = pd.DataFrame(atac_pool, index=atac_batch_adata.obs_names, columns=atac_batch_adata.var_names)
 
         print("Sketching data...")

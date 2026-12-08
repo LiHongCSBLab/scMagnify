@@ -17,7 +17,7 @@ from sklearn.metrics import pairwise_distances
 
 from scmagnify import logging as logg
 from scmagnify.settings import settings
-from scmagnify.utils import ProgressParallel, _get_data_modal, d
+from scmagnify.utils import ProgressParallel, _get_data_modal, _to_dense, d
 
 if TYPE_CHECKING:
     from anndata import AnnData
@@ -106,6 +106,92 @@ def _pyranges_to_strings(gr_obj: pr.PyRanges) -> list[str]:
     return gr
 
 
+def _rank_and_zscore_rows(X: np.ndarray) -> np.ndarray:
+    """Rank rows along axis=1 and unit-normalize so dot products equal Spearman correlations."""
+    arr = np.asarray(X, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    ranked = rankdata(arr, axis=1).astype(np.float32)
+    ranked -= ranked.mean(axis=1, keepdims=True)
+    norms = np.linalg.norm(ranked, axis=1, keepdims=True)
+    nonzero = norms[:, 0] > 0
+    ranked[nonzero] /= norms[nonzero]
+    ranked[~nonzero] = 0.0
+    return ranked
+
+
+def _compute_peak_gene_corrs_vectorized(
+    meta_atac_adata: AnnData,
+    meta_rna_adata: AnnData,
+    gene_selected: list[str],
+    transcripts: pd.DataFrame,
+    span: int = 100000,
+    n_rand_samples: int = 100,
+) -> dict[str, pd.DataFrame | int]:
+    """Vectorized Spearman peak-gene correlation with GC/counts-matched background sampling."""
+    if not gene_selected:
+        return {}
+
+    peak_names = meta_atac_adata.var_names.to_numpy()
+    atac_rank_z = _rank_and_zscore_rows(_to_dense(meta_atac_adata.X).T)
+    rna_rank_z = _rank_and_zscore_rows(_to_dense(meta_rna_adata[:, gene_selected].X).T)
+
+    # Pre-group background peaks by (GC_bin, counts_bin)
+    gc_bins = meta_atac_adata.var["GC_bin"].to_numpy()
+    cnt_bins = meta_atac_adata.var["counts_bin"].to_numpy()
+    bg_bins: dict[tuple, np.ndarray] = {}
+    for idx, key in enumerate(zip(gc_bins, cnt_bins, strict=False)):
+        bg_bins.setdefault(key, []).append(idx)
+    bg_bins = {k: np.asarray(v, dtype=np.int64) for k, v in bg_bins.items()}
+
+    # Single PyRanges join across all selected genes
+    sub_tx = transcripts[transcripts["gene_name"].isin(gene_selected)].copy()
+    gene_to_peaks: dict[str, np.ndarray] = {}
+    if not sub_tx.empty:
+        sub_tx["_len"] = sub_tx["End"] - sub_tx["Start"]
+        longest = sub_tx.sort_values("_len", ascending=False).drop_duplicates("gene_name")
+        genes_pr = pr.from_dict(
+            {
+                "Chromosome": longest["Chromosome"].to_numpy(),
+                "Start": np.maximum(0, longest["Start"].to_numpy() - span),
+                "End": longest["End"].to_numpy() + span,
+                "gene_name": longest["gene_name"].to_numpy(),
+            }
+        )
+        peaks_df = _pyranges_from_strings(meta_atac_adata.var_names).df
+        peaks_df["peak_idx"] = np.arange(len(peak_names))
+        peaks_pr = pr.PyRanges(peaks_df)
+        overlap_df = peaks_pr.join(genes_pr).df
+        if not overlap_df.empty:
+            gene_to_peaks = {
+                g: grp["peak_idx"].to_numpy(dtype=np.int64) for g, grp in overlap_df.groupby("gene_name", sort=False)
+            }
+
+    results: dict[str, pd.DataFrame | int] = {}
+    for g_idx, gene in enumerate(gene_selected):
+        p_idx = gene_to_peaks.get(gene)
+        if p_idx is None or len(p_idx) == 0:
+            results[gene] = 0
+            continue
+
+        y_vec = rna_rank_z[g_idx]
+        cors = atac_rank_z[p_idx] @ y_vec
+        pvals = np.ones(len(p_idx), dtype=np.float64)
+
+        for k, pk in enumerate(p_idx):
+            pool = bg_bins[(gc_bins[pk], cnt_bins[pk])]
+            replace = len(pool) < n_rand_samples
+            rand_idx = np.random.choice(pool, size=n_rand_samples, replace=replace)
+            rand_cors = atac_rank_z[rand_idx] @ y_vec
+            m = float(np.mean(rand_cors))
+            v = float(np.std(rand_cors))
+            pvals[k] = float(norm.sf(cors[k], loc=m, scale=v)) if v > 0 else 1.0
+
+        results[gene] = pd.DataFrame({"cor": cors.astype(np.float64), "pval": pvals}, index=peak_names[p_idx])
+
+    return results
+
+
 def _peaks_correlations_per_gene(
     gene: str,
     meta_atac_adata: AnnData,
@@ -154,7 +240,7 @@ def _peaks_correlations_per_gene(
     longest_transcript = gene_transcripts[
         np.arange(len(gene_transcripts)) == np.argmax(gene_transcripts.End - gene_transcripts.Start)
     ]
-    start = longest_transcript.Start.values[0] - span
+    start = max(0, longest_transcript.Start.values[0] - span)
     end = longest_transcript.End.values[0] + span
 
     # Gene span
@@ -173,12 +259,12 @@ def _peaks_correlations_per_gene(
     gene_peaks_str = _pyranges_to_strings(gene_peaks)
 
     atac_exprs = pd.DataFrame(
-        meta_atac_adata.X.A,
+        _to_dense(meta_atac_adata.X),
         index=meta_atac_adata.obs_names,
         columns=meta_atac_adata.var_names,
     )
     rna_exprs = pd.DataFrame(
-        meta_rna_adata.X.A,
+        _to_dense(meta_rna_adata.X),
         index=meta_rna_adata.obs_names,
         columns=meta_rna_adata.var_names,
     )
@@ -253,7 +339,7 @@ def _peaks_correlations_per_gene_gpu(
     longest_transcript = gene_transcripts[
         np.arange(len(gene_transcripts)) == np.argmax(gene_transcripts.End - gene_transcripts.Start)
     ]
-    start = longest_transcript.Start.values[0] - span
+    start = max(0, longest_transcript.Start.values[0] - span)
     end = longest_transcript.End.values[0] + span
 
     gene_pr = pr.from_dict(
@@ -271,12 +357,12 @@ def _peaks_correlations_per_gene_gpu(
     gene_peaks_str = _pyranges_to_strings(gene_peaks)
 
     atac_exprs = pd.DataFrame(
-        meta_atac_adata.X.A,
+        _to_dense(meta_atac_adata.X),
         index=meta_atac_adata.obs_names,
         columns=meta_atac_adata.var_names,
     )
     rna_exprs = pd.DataFrame(
-        meta_rna_adata.X.A,
+        _to_dense(meta_rna_adata.X),
         index=meta_rna_adata.obs_names,
         columns=meta_rna_adata.var_names,
     )
@@ -358,18 +444,22 @@ def _filter_peak_gene_corrs(
             - cor (float)
             - pval (float)
     """
-    rows = []
-
+    frames = []
     for gene, df in gene_peak_corrs.items():
         if isinstance(df, int) or df is None or df.empty:
             continue
-        filtered_df = df[(df.cor > cor_cutoff) & (df.pval < pval_cutoff)]
-        for peak, row in filtered_df.iterrows():
-            rows.append({"peak": peak, "gene": gene, "cor": row["cor"], "pval": row["pval"]})
+        filtered_df = df[(df["cor"] > cor_cutoff) & (df["pval"] < pval_cutoff)]
+        if filtered_df.empty:
+            continue
+        sub = filtered_df[["cor", "pval"]].copy()
+        sub.insert(0, "gene", gene)
+        sub.index.name = "peak"
+        frames.append(sub)
 
-    peak_gene_df = pd.DataFrame(rows)
-    peak_gene_df.set_index("peak", inplace=True)
-    return peak_gene_df
+    if not frames:
+        return pd.DataFrame(columns=["gene", "cor", "pval"]).rename_axis("peak")
+
+    return pd.concat(frames, axis=0)
 
 
 @d.dedent
@@ -438,12 +528,12 @@ def connect_peaks_genes(
 
     sc.pp.filter_genes(meta_rna_adata, min_cells=3)
 
-    # # Check GC content in ATAC data
-    # if "GC" not in meta_atac_adata.var.columns:
-    #     from scmagnify.tools._motif_scan import _add_peak_info
+    # Check GC content in ATAC data
+    if "GC" not in meta_atac_adata.var.columns:
+        from scmagnify.tools._motif_scan import _add_peak_info
 
-    #     logg.info("Adding GC content to ATAC data...")
-    #     _add_peak_info(meta_atac_adata)
+        logg.info("Adding GC content to ATAC data...")
+        _add_peak_info(meta_atac_adata)
 
     if gene_selected is None:
         adata = _get_data_modal(data, rna_key)
@@ -461,18 +551,14 @@ def connect_peaks_genes(
     transcripts = _load_transcripts(path_to_gtf)
 
     logg.info("Calculating peak-gene correlations...")
-    gene_peak_correlations = ProgressParallel(
-        use_nested=True,
-        total=len(gene_selected),
-        desc="Peak-gene correlations",
-        n_jobs=n_jobs,
-    )(
-        delayed(_peaks_correlations_per_gene)(gene, meta_atac_adata, meta_rna_adata, transcripts, span, n_rand_samples)
-        for gene in gene_selected
+    gene_peak_correlations = _compute_peak_gene_corrs_vectorized(
+        meta_atac_adata=meta_atac_adata,
+        meta_rna_adata=meta_rna_adata,
+        gene_selected=gene_selected,
+        transcripts=transcripts,
+        span=span,
+        n_rand_samples=n_rand_samples,
     )
-
-    # gene_peak_correlations = pd.Series(gene_peak_correlations, index=gene_selected)
-    gene_peak_correlations = dict(zip(gene_selected, gene_peak_correlations, strict=False))
 
     filtered_peak_gene_corrs = _filter_peak_gene_corrs(gene_peak_correlations, cor_cutoff, pval_cutoff)
 

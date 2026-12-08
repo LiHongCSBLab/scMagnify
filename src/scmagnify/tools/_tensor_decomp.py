@@ -421,7 +421,7 @@ class RegDecomp:
                 for key in self.data.mod[mod_key].varm.keys():
                     if key.endswith("_loadings"):
                         df_loadings = self.data.mod[mod_key].varm[key].copy()
-                        # df_loadings.rename(index=rename_map, inplace=True)
+                        df_loadings.rename(index=rename_map, inplace=True)
                         self.data.mod[mod_key].varm[key] = df_loadings.loc[final_order]
         else:
             logg.warning(f"Activity matrix '{mod_key}' not found. Skipping.")
@@ -461,47 +461,25 @@ def _network_to_tensor(
         - multiscale_network: Signed coefficient matrix.
         - norm_lags: Normalized lag matrix.
     """
-    # Get the number of regulators and targets
     num_regs = len(tf_names)
     num_targets = len(tg_names)
-
-    # Initialize the matrices
-    ensemble_network = np.zeros((num_regs, num_targets))
-    norm_lags = np.zeros((num_regs, num_targets))
-
-    # Determine the number of lag columns
-    num_lags = len([col for col in edges_df.columns if col.startswith("lag_")])
-    multiscale_network = np.zeros((num_lags, num_regs, num_targets))
-
-    # Create a mapping from tf_names and tg_names to indices
-    reg_index = {reg: idx for idx, reg in enumerate(tf_names)}
-    target_index = {target: idx for idx, target in enumerate(tg_names)}
-
-    # Populate the matrices using the edges_df
-    for _, row in edges_df.iterrows():
-        reg = row["TF"]
-        target = row["Target"]
-        score = row["score"]
-        norm_lag = row["norm_lags"]
-
-        reg_idx = reg_index[reg]
-        target_idx = target_index[target]
-
-        ensemble_network[reg_idx, target_idx] = score
-        norm_lags[reg_idx, target_idx] = norm_lag
-
-        for l in range(num_lags):
-            lag_col = f"lag_{l+1}"
-            multiscale_network[l, reg_idx, target_idx] = row[lag_col]
-
-    # turn nan to 0
-    ensemble_network[np.isnan(ensemble_network)] = 0
-    multiscale_network[np.isnan(multiscale_network)] = 0
+    reg_idx = pd.Index(tf_names).get_indexer(edges_df["TF"])
+    tgt_idx = pd.Index(tg_names).get_indexer(edges_df["Target"])
+    valid = (reg_idx >= 0) & (tgt_idx >= 0)
+    r = reg_idx[valid]
+    c = tgt_idx[valid]
 
     if mode == "multiscale":
-        return multiscale_network
+        lag_cols = [col for col in edges_df.columns if col.startswith("lag_")]
+        num_lags = len(lag_cols)
+        multiscale_network = np.zeros((num_lags, num_regs, num_targets))
+        for l, lag_col in enumerate(lag_cols):
+            multiscale_network[l, r, c] = edges_df[lag_col].to_numpy()[valid]
+        return np.nan_to_num(multiscale_network, nan=0.0)
     elif mode == "ensemble":
-        return ensemble_network
+        ensemble_network = np.zeros((num_regs, num_targets))
+        ensemble_network[r, c] = edges_df["score"].to_numpy()[valid]
+        return np.nan_to_num(ensemble_network, nan=0.0)
 
 
 @d.dedent

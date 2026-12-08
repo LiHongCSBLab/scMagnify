@@ -5,12 +5,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pandas as pd
 import scanpy as sc
+import scipy.sparse as sp
 from rich.console import Console
-from rich.progress import Progress, track
 from rich.table import Table
 
 from scmagnify import settings
-from scmagnify.utils import _edge_to_matrix, _get_data_modal, _matrix_to_edge, _str_to_list
+from scmagnify.utils import _get_data_modal, _str_to_list
 
 if TYPE_CHECKING:
     from typing import Literal
@@ -21,45 +21,106 @@ if TYPE_CHECKING:
 __all__ = ["build_chrom_constraint", "import_chrom_constraint", "chromatin_constraint"]
 
 
+def _build_gene_tf_edges(
+    filtered_motif_score: pd.DataFrame,
+    filtered_gene_peak_corrs: pd.DataFrame,
+) -> pd.DataFrame:
+    """Build binary (TF, Target, Score) edges via sparse peak-to-TF and gene-to-peak multiplication."""
+    if filtered_motif_score.empty or filtered_gene_peak_corrs.empty:
+        return pd.DataFrame(columns=["TF", "Target", "Score"])
+
+    # Deduplicate motif -> TF list mapping without mutating the input DataFrame
+    motif_to_tfs: dict[str, list[str]] = {}
+    for motif_id, raw_factors in zip(
+        filtered_motif_score["motif_id"],
+        filtered_motif_score["motif2factors"],
+        strict=False,
+    ):
+        if motif_id not in motif_to_tfs:
+            factors = _str_to_list(raw_factors) if isinstance(raw_factors, str) else list(raw_factors)
+            motif_to_tfs[motif_id] = [str(tf).upper() for tf in factors if str(tf)]
+
+    # Build sparse peak x TF binary matrix
+    peak_cats = pd.Index(filtered_motif_score["seqname"].unique())
+    peak_to_idx = {p: i for i, p in enumerate(peak_cats)}
+
+    tf_to_idx: dict[str, int] = {}
+    tf_names: list[str] = []
+    peak_rows: list[int] = []
+    tf_cols: list[int] = []
+
+    for seqname, motif_id in zip(
+        filtered_motif_score["seqname"],
+        filtered_motif_score["motif_id"],
+        strict=False,
+    ):
+        p_idx = peak_to_idx[seqname]
+        for tf in motif_to_tfs.get(motif_id, ()):
+            t_idx = tf_to_idx.get(tf)
+            if t_idx is None:
+                t_idx = len(tf_names)
+                tf_to_idx[tf] = t_idx
+                tf_names.append(tf)
+            peak_rows.append(p_idx)
+            tf_cols.append(t_idx)
+
+    if not peak_rows:
+        return pd.DataFrame(columns=["TF", "Target", "Score"])
+
+    peak_tf = sp.csr_matrix(
+        (np.ones(len(peak_rows), dtype=np.int8), (peak_rows, tf_cols)),
+        shape=(len(peak_cats), len(tf_names)),
+    )
+    peak_tf.data[:] = 1
+
+    # Subset strictly to (gene, peak) so numeric columns (e.g. cor, pval) never leak as TFs
+    gp = filtered_gene_peak_corrs[["gene", "peak"]].dropna()
+    gp = gp[gp["peak"].isin(peak_to_idx)]
+    if gp.empty:
+        return pd.DataFrame(columns=["TF", "Target", "Score"])
+
+    gene_cats = pd.Index(gp["gene"].unique())
+    gene_to_idx = {g: i for i, g in enumerate(gene_cats)}
+    g_rows = gp["gene"].map(gene_to_idx).to_numpy()
+    p_cols = gp["peak"].map(peak_to_idx).to_numpy()
+
+    gene_peak = sp.csr_matrix(
+        (np.ones(len(g_rows), dtype=np.int8), (g_rows, p_cols)),
+        shape=(len(gene_cats), len(peak_cats)),
+    )
+    gene_tf = (gene_peak @ peak_tf).tocoo()
+    if gene_tf.nnz == 0:
+        return pd.DataFrame(columns=["TF", "Target", "Score"])
+
+    tf_arr = np.asarray(tf_names)
+    gene_arr = gene_cats.to_numpy()
+    return pd.DataFrame(
+        {
+            "TF": tf_arr[gene_tf.col],
+            "Target": gene_arr[gene_tf.row],
+            "Score": np.ones(gene_tf.nnz, dtype=np.int8),
+        }
+    )
+
+
+def _edges_to_binary_matrix(
+    edges_df: pd.DataFrame,
+    regulators: pd.Index,
+    targets: pd.Index,
+) -> np.ndarray:
+    """Scatter binary edges into a dense (n_reg, n_target) float64 array."""
+    mat = np.zeros((len(regulators), len(targets)), dtype=float)
+    if edges_df.empty:
+        return mat
+    reg_idx = regulators.get_indexer(edges_df["TF"])
+    tgt_idx = targets.get_indexer(edges_df["Target"])
+    valid = (reg_idx >= 0) & (tgt_idx >= 0)
+    mat[reg_idx[valid], tgt_idx[valid]] = 1.0
+    return mat
+
+
 def build_chrom_constraint(filtered_motif_score, filtered_gene_peak_corrs):
-    peak_list = filtered_motif_score["seqname"].unique()
-    multi_index_df = filtered_motif_score.set_index(["seqname", "motif_id"])
-
-    motif2factors = filtered_motif_score[["motif_id", "motif2factors"]]
-    motif2factors.set_index("motif_id", inplace=True)
-    dic_motif2TFs = {}
-    for motif_id, motif2factor in motif2factors.iterrows():
-        dic_motif2TFs[motif_id] = motif2factor["motif2factors"]
-
-    li = []
-    for peak in track(peak_list, description="Building chromatin constraint..."):
-        motifs = multi_index_df.loc[peak].index
-        tfs = []
-        for motif in motifs:
-            tfs += dic_motif2TFs[motif]
-
-        tfs = np.unique(tfs)
-        series = pd.Series(np.repeat(1, len(tfs)), index=tfs)
-        li.append(series)
-
-    TF_onehot = pd.concat(li, axis=1, sort=True).transpose().fillna(0).astype(int)
-    TF_onehot.index = peak_list
-    del li
-
-    # peak2tf = pd.concat([filtered_gene_peak_corrs, TF_onehot], axis=1, sort=True)
-    peak2tf = pd.merge(filtered_gene_peak_corrs, TF_onehot, left_on="peak", right_index=True)
-    # peak2tf.rename(columns={"gene": "gene_symbol"}, inplace=True)
-
-    gene2tf = peak2tf.groupby("gene").sum().applymap(lambda x: np.where(x > 0, 1, 0))
-    gene2tf.columns = gene2tf.columns.str.upper()
-    # tf_selected = gene2tf.columns.intersection(gene_selected)
-
-    # filtered_gene2tf = gene2tf[tf_selected]
-    gene2tf_onehot = gene2tf.groupby(level=0, axis=1).sum().applymap(lambda x: np.where(x > 0, 1, 0))
-
-    gene2tf_edges = _matrix_to_edge(gene2tf_onehot.T)
-
-    return gene2tf_edges
+    return _build_gene_tf_edges(filtered_motif_score, filtered_gene_peak_corrs)
 
 
 def import_chrom_constraint(
@@ -83,7 +144,9 @@ def import_chrom_constraint(
         basal_grn["Score"] = 1
 
     all_genes = pd.concat([basal_grn["TF"], basal_grn["Target"]]).unique()
-    if not isinstance(gene_selected, pd.DataFrame):
+    if gene_selected is None:
+        gene_selected = adata.var_names
+    elif not isinstance(gene_selected, pd.DataFrame):
         gene_selected = pd.Index(gene_selected)
     gene_selected = gene_selected.intersection(all_genes)
 
@@ -124,16 +187,9 @@ def import_chrom_constraint(
         f"n_targets_in_both: {adata_fil.var['is_target'].sum()} \n",
     )
 
-    mat = np.zeros([adata_fil.var["is_reg"].sum(), adata_fil.var["is_target"].sum()])
-    df = pd.DataFrame(mat)
-
-    df.index = adata_fil[:, adata_fil.var["is_reg"]].var_names
-    df.columns = adata_fil[:, adata_fil.var["is_target"]].var_names
-
-    for _, row in basal_grn_filtered.iterrows():
-        df.loc[row["TF"], row["Target"]] = 1
-
-    basal_grn = df.values
+    reg_names = adata_fil[:, adata_fil.var["is_reg"]].var_names
+    tgt_names = adata_fil[:, adata_fil.var["is_target"]].var_names
+    basal_grn = _edges_to_binary_matrix(basal_grn_filtered, reg_names, tgt_names)
 
     return adata_fil, basal_grn
 
@@ -169,57 +225,8 @@ def chromatin_constraint(
     # ----------------------------------
 
     filtered_motif_score = data.uns["motif_scan"]["motif_score"]
-    data.uns["motif_scan"]["motif_score"]["motif2factors"] = [
-        _str_to_list(x) for x in filtered_motif_score["motif2factors"]
-    ]
-
-    filtered_motif_score = data.uns["motif_scan"]["motif_score"]
-
-    peak_list = filtered_motif_score["seqname"].unique()
-    multi_index_df = filtered_motif_score.set_index(["seqname", "motif_id"])
-
-    # Create a dictionary mapping motif IDs to transcription factors (TFs)
-    motif2factors = filtered_motif_score[["motif_id", "motif2factors"]]
-    motif2factors.set_index("motif_id", inplace=True)
-    motif_to_tfs = {}
-
-    # Build one-hot encoded matrix for TFs
-    with Progress() as progress:
-        # Task1：Mapping motifs to TFs
-        task1 = progress.add_task("[cyan]Mapping motifs to TFs...", total=len(motif2factors))
-
-        for motif_id, motif2factor in motif2factors.iterrows():
-            motif_to_tfs[motif_id] = motif2factor["motif2factors"]
-            progress.update(task1, advance=1)
-
-        # Task2：Building chromatin constraint
-        task2 = progress.add_task("[green]Building chromatin constraint...", total=len(peak_list))
-        tf_onehot_list = []
-        for peak in peak_list:
-            motifs = multi_index_df.loc[peak].index
-            tfs = []
-            for motif in motifs:
-                tfs += motif_to_tfs[motif]
-            tfs = np.unique(tfs)
-            series = pd.Series(np.repeat(1, len(tfs)), index=tfs)
-            tf_onehot_list.append(series)
-            progress.update(task2, advance=1)
-
-    tf_onehot = pd.concat(tf_onehot_list, axis=1, sort=True).transpose().fillna(0).astype(int)
-    tf_onehot.index = peak_list
-    del tf_onehot_list
-
-    # Merge TF one-hot matrix with gene-peak correlations
     filtered_peak_gene_corrs = data.uns["peak_gene_corrs"]["filtered_corrs"]
-    peak_to_tf = pd.merge(filtered_peak_gene_corrs, tf_onehot, left_on="peak", right_index=True)
-
-    # Aggregate TF bindings by gene
-    gene_to_tf = peak_to_tf.groupby("gene").sum().applymap(lambda x: np.where(x > 0, 1, 0))
-    gene_to_tf.columns = gene_to_tf.columns.str.upper()
-
-    # Convert gene-to-TF matrix to edges
-    gene_to_tf_onehot = gene_to_tf.groupby(level=0, axis=1).sum().applymap(lambda x: np.where(x > 0, 1, 0))
-    basal_grn = _matrix_to_edge(gene_to_tf_onehot.T)
+    basal_grn = _build_gene_tf_edges(filtered_motif_score, filtered_peak_gene_corrs)
 
     # -----------------------------------------------------
     # Step 2: Import chromatin constraint into the model
@@ -277,10 +284,8 @@ def chromatin_constraint(
     console.print(table)
 
     # Create a matrix for the chromatin constraint
-    chrom_constraint = _edge_to_matrix(
-        basal_grn_filtered,
-        adata_fil[:, adata_fil.var["is_reg"]].var_names,
-        adata_fil[:, adata_fil.var["is_target"]].var_names,
-    )
+    reg_names = adata_fil[:, adata_fil.var["is_reg"]].var_names
+    tgt_names = adata_fil[:, adata_fil.var["is_target"]].var_names
+    chrom_constraint = _edges_to_binary_matrix(basal_grn_filtered, reg_names, tgt_names)
 
-    return adata_fil, chrom_constraint.values
+    return adata_fil, chrom_constraint

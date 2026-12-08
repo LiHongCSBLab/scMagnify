@@ -63,24 +63,28 @@ def _test_assoc(data: list[dict[str, Any]], n_splines: int = 5) -> list[float | 
         with contextlib.redirect_stdout(fit_stdout), contextlib.redirect_stderr(fit_stderr):
             gam = GAM(s(0, n_splines=n_splines), max_iter=max_iter, tol=tol).fit(t, exp)
         fit_msg = (fit_stdout.getvalue() + fit_stderr.getvalue()).lower()
-        gam_res = {"d": gam.logs_["deviance"][-1], "df": gam.statistics_["deviance"], "p": gam.predict(t)}
+        pred = np.asarray(gam.predict(t), dtype=float)
+        edof = float(gam.statistics_["edof"])
 
-        odf = gam_res["df"] - 1
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            gam0 = GAM(max_iter=max_iter, tol=tol).fit(np.ones(t.shape[0]), exp)
+    exp_arr = np.asarray(exp, dtype=float)
+    n = len(exp_arr)
+    d0 = float(np.sum((exp_arr - np.mean(exp_arr)) ** 2))
+    d1 = float(np.sum((exp_arr - pred) ** 2))
+    df_res0 = n - 1
+    df_res1 = max(n - edof, 1e-8)
+    df_num = max(df_res0 - df_res1, 1e-8)
 
-    if gam_res["d"] == 0:
-        fstat = 0
+    if d0 <= 0.0:
+        fstat, pval = 0.0, 1.0
+    elif d1 <= 0.0:
+        fstat, pval = np.inf, 0.0
+    elif d0 <= d1:
+        fstat, pval = 0.0, 1.0
     else:
-        fstat = (
-            (gam0.logs_["deviance"][-1] - gam_res["d"]) / (gam0.statistics_["deviance"] - odf) / ((gam_res["d"]) / odf)
-        )
+        fstat = ((d0 - d1) / df_num) / (d1 / df_res1)
+        pval = float(f.sf(fstat, df_num, df_res1))
 
-    df_res0 = gam0.statistics_["deviance"]
-    df_res_odf = df_res0 - odf
-    pval = f.sf(fstat, df_res_odf, odf)  # f.sf is the survival function (1-CDF)
-    pr = gam_res["p"]
-    A = max(pr) - min(pr)
+    A = float(np.max(pred) - np.min(pred))
     converged = bool(gam.statistics_.get("converged", "did not converge" not in fit_msg))
     if "did not converge" in fit_msg:
         converged = False
@@ -99,6 +103,7 @@ def test_association(
     tol: float = 1e-4,
     fdr_cutoff: float = 1e-3,
     A_cutoff: float = 0.5,
+    correction_method: str = "fdr_bh",
     n_jobs: int = 10,
     recompute: bool = False,
 ) -> AnnData | MuData:
@@ -120,6 +125,9 @@ def test_association(
         False discovery rate cutoff. Default is 1e-3.
     A_cutoff
         Amplitude cutoff. Default is 0.5.
+    correction_method
+        Multiple testing correction method passed to `statsmodels.stats.multitest.multipletests`.
+        Default is `'fdr_bh'`.
     %(n_jobs)s
     recompute
         If True, recompute the association test. If False, use existing results.
@@ -142,28 +150,24 @@ def test_association(
         if time_key not in adata.obs:
             raise ValueError(f"{time_key} not found in adata.obs")
 
-        df = adata.obs.loc[:, [time_key]]
-        df["t"] = df[time_key]
-
-        X_t = list(zip([df] * len(Xgenes), Xgenes, strict=False))
+        t_arr = adata.obs[time_key].to_numpy()
+        meta = {"t": t_arr, "max_iter": max_iter, "tol": tol}
 
         logg.info(
             f"Testing association between [bright_cyan]{layer}[/bright_cyan] gene expression and [bright_cyan]{time_key}[/bright_cyan]..."
         )
-        payload = [{"t": x[0]["t"], "max_iter": max_iter, "tol": tol} for x in X_t]
-        X_t = list(zip(payload, Xgenes, strict=False))
 
         stat = ProgressParallel(
             use_nested=True,
-            total=len(X_t),
+            total=len(Xgenes),
             desc="Test Association",
             n_jobs=n_jobs,
-        )(delayed(_test_assoc)(X_t[d], n_splines) for d in range(len(X_t)))
+        )(delayed(_test_assoc)([meta, x_gene], n_splines) for x_gene in Xgenes)
 
         stat = pd.DataFrame(stat, index=adata.var_names, columns=["p_val", "A", "converged"])
         stat["converged"] = stat["converged"].astype(bool)
         stat["not_converged"] = ~stat["converged"]
-        stat["fdr"] = multipletests(stat.p_val, method="bonferroni")[1]
+        stat["fdr"] = multipletests(stat.p_val, method=correction_method)[1]
         stat = stat.sort_values("A", ascending=False)
 
         # Store the results in adata.varm
