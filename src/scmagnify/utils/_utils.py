@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 import pyranges as pr
+import scipy.sparse as sp
 from anndata import AnnData
 from mudata import MuData
 from rich.console import Console
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from scmagnify.GRNMuData import GRNMuData
 
 __all__ = [
+    "_to_dense",
     "_get_data_modal",
     "_get_X",
     "_validate_obsm_key",
@@ -39,6 +40,13 @@ __all__ = [
     "_pyranges_to_strings",
     "_pyranges_from_strings",
 ]
+
+
+def _to_dense(X) -> np.ndarray:
+    """Convert a sparse matrix or array-like object to a dense NumPy ndarray."""
+    if sp.issparse(X):
+        return X.toarray()
+    return np.asarray(X)
 
 
 def _get_data_modal(data: AnnData | MuData | GRNMuData, modal: Literal["GRN", "ATAC", "RNA"]) -> AnnData:
@@ -332,33 +340,25 @@ def _matrix_to_edge(
     edge DataFrame [TF, Target, Score]
     """
     if isinstance(m, pd.DataFrame):
-        mat = deepcopy(m)
-        rownames = np.array(mat.index)
-        colnames = np.array(mat.columns)
-
+        mat_np = m.to_numpy()
+        rownames = np.asarray(m.index)
+        colnames = np.asarray(m.columns)
     elif isinstance(m, np.ndarray):
-        mat = deepcopy(m)
-        mat = pd.DataFrame(mat)
+        mat_np = m
         if rownames is None or colnames is None:
             raise ValueError("rownames and colnames must be provided if m is numpy.ndarray")
-        rownames = np.array(rownames)
-        colnames = np.array(colnames)
+        rownames = np.asarray(rownames)
+        colnames = np.asarray(colnames)
+    else:
+        raise TypeError("m must be a pandas.DataFrame or numpy.ndarray")
 
-    num_regs = rownames.shape[0]
-    num_targets = colnames.shape[0]
-
-    mat_indicator_all = np.zeros([num_regs, num_targets])
-
-    mat_indicator_all[abs(mat) > 0] = 1
-    idx_row, idx_col = np.where(mat_indicator_all)
-
-    idx = list(zip(idx_row, idx_col, strict=False))
-    # for row, col in idx:
-    #    if row == col:
-    #        idx.remove((row, col))
-
+    idx_row, idx_col = np.nonzero(np.abs(mat_np) > 0)
     edges_df = pd.DataFrame(
-        {"TF": rownames[idx_row], "Target": colnames[idx_col], "Score": [mat.iloc[row, col] for row, col in idx]}
+        {
+            "TF": rownames[idx_row],
+            "Target": colnames[idx_col],
+            "Score": mat_np[idx_row, idx_col],
+        }
     )
 
     edge = edges_df.sort_values("Score", ascending=False).reset_index(drop=True)
@@ -382,11 +382,18 @@ def _edge_to_matrix(
     -------
     matrix DataFrame
     """
-    matrix = pd.DataFrame(0.0, index=rownames, columns=colnames, dtype=float)
-    for _, row in edge.iterrows():
-        matrix.loc[row["TF"], row["Target"]] = row["score"]
+    row_idx = pd.Index(edge["TF"].unique() if rownames is None else rownames)
+    col_idx = pd.Index(edge["Target"].unique() if colnames is None else colnames)
 
-    return matrix
+    mat = np.zeros((len(row_idx), len(col_idx)), dtype=float)
+    if not edge.empty:
+        score_col = "score" if "score" in edge.columns else "Score"
+        r = row_idx.get_indexer(edge["TF"])
+        c = col_idx.get_indexer(edge["Target"])
+        valid = (r >= 0) & (c >= 0)
+        mat[r[valid], c[valid]] = edge[score_col].to_numpy(dtype=float)[valid]
+
+    return pd.DataFrame(mat, index=row_idx, columns=col_idx, dtype=float)
 
 
 def filter_network(

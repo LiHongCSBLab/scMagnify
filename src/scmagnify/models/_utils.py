@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-from copy import deepcopy
 from typing import TYPE_CHECKING
 
 import cellrank as cr
@@ -9,14 +7,15 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 import scanpy as sc
+import scipy.sparse as sp
 import torch
 from rich.console import Console
-from rich.progress import Progress
 from rich.table import Table
 
 from scmagnify import logging as logg
 from scmagnify.settings import settings
-from scmagnify.utils import _edge_to_matrix, _get_data_modal, _matrix_to_edge, _str_to_list, d
+from scmagnify.tools._basal_grn import _build_gene_tf_edges, _edges_to_binary_matrix
+from scmagnify.utils import _get_data_modal, _to_dense, d
 
 if TYPE_CHECKING:
     from typing import Literal
@@ -81,7 +80,7 @@ def partial_ordering(
         Diffusion operator tensor aggregating lagged transitions.
     """
     logg.info("Normalizing data: 0 mean, 1 SD")
-    X_orig = adata.X.A.copy()
+    X_orig = _to_dense(adata.X).copy()
     std = X_orig.std(0)
     std[std == 0] = 1
 
@@ -102,33 +101,28 @@ def partial_ordering(
         pk = cr.kernels.PseudotimeKernel(adata, time_key=dyn).compute_transition_matrix(show_progress_bar=False)
         A = pk.transition_matrix
 
-    A = A.toarray()
-
-    for i in range(len(A)):
-        for j in range(len(A)):
-            if A[i][j] > 0 and A[j][i] > 0 and A[i][j] > A[j][i]:
-                A[j][i] = 0
+    A = sp.csr_matrix(A, dtype=np.float32)
+    A_T = A.T.tocsr()
+    mask_drop = (A > 0).multiply(A_T > 0).multiply(A < A_T)
+    A = A - A.multiply(mask_drop)
+    A.eliminate_zeros()
 
     logg.info("Constructing S matrix...")
-    D = torch.FloatTensor(A)
-    S = D.clone()
-    D_sum = D.sum(0)
-    D_sum[D_sum == 0] = 1
-
-    S = (S / D_sum).T
-
-    A = torch.FloatTensor(S)
+    col_sum = np.asarray(A.sum(axis=0)).ravel()
+    col_sum[col_sum == 0] = 1.0
+    S = (A @ sp.diags(1.0 / col_sum, format="csr")).T.tocsr()
 
     logg.info("Calculating diffusion lags...")
 
+    X_np = X.numpy()
     ax = []
-    cur = A
+    cur = S.copy()
 
     for _ in range(lag):
-        ax.append(torch.matmul(cur, X))
-        cur = torch.matmul(A, cur)
-        for i in range(len(cur)):
-            cur[i][i] = 0
+        ax.append(torch.from_numpy(np.asarray(cur @ X_np, dtype=np.float32)))
+        cur = (S @ cur).tocsr()
+        cur.setdiag(0)
+        cur.eliminate_zeros()
 
     AX = torch.stack(ax)
 
@@ -172,61 +166,9 @@ def chromatin_constraint(
     # ----------------------------------
     # Step 1: Build chromatin constraint
     # ----------------------------------
-    data = data.copy()
-    data.uns["motif_scan"]["motif_score"]["motif2factors"] = [
-        _str_to_list(x) for x in data.uns["motif_scan"]["motif_score"]["motif2factors"]
-    ]
-
     filtered_motif_score = data.uns["motif_scan"]["motif_score"]
-
-    peak_list = filtered_motif_score["seqname"].unique()
-    multi_index_df = filtered_motif_score.set_index(["seqname", "motif_id"])
-
-    # Create a dictionary mapping motif IDs to transcription factors (TFs)
-    motif2factors = filtered_motif_score[["motif_id", "motif2factors"]]
-    motif2factors.set_index("motif_id", inplace=True)
-    motif_to_tfs = {}
-
-    # Build one-hot encoded matrix for TFs
-    with Progress() as progress:
-        # Task1：Mapping motifs to TFs
-        task1 = progress.add_task("[cyan]Mapping motifs to TFs...", total=len(motif2factors))
-
-        for motif_id, motif2factor in motif2factors.iterrows():
-            motif_to_tfs[motif_id] = motif2factor["motif2factors"]
-            progress.update(task1, advance=1)
-
-        # Task2：Building chromatin constraint
-        task2 = progress.add_task("[green]Building chromatin constraint...", total=len(peak_list))
-        tf_onehot_list = []
-        for peak in peak_list:
-            motifs = multi_index_df.loc[peak].index
-            tfs = []
-            for motif in motifs:
-                tfs += motif_to_tfs[motif]
-            tfs = np.unique(tfs)
-            series = pd.Series(np.repeat(1, len(tfs)), index=tfs)
-            tf_onehot_list.append(series)
-            progress.update(task2, advance=1)
-
-    tf_onehot = pd.concat(tf_onehot_list, axis=1, sort=True).transpose().fillna(0).astype(int)
-    tf_onehot.index = peak_list
-    del tf_onehot_list
-
-    # Merge TF one-hot matrix with gene-peak correlations
     filtered_peak_gene_corrs = data.uns["peak_gene_corrs"]["filtered_corrs"]
-    peak_to_tf = pd.merge(filtered_peak_gene_corrs, tf_onehot, left_on="peak", right_index=True)
-
-    # save peak_to_tf
-    peak_to_tf.to_csv(os.path.join(settings.tmpfiles_dir, "peak_to_tf.csv"), index=True, header=True, sep="\t")
-
-    # Aggregate TF bindings by gene
-    gene_to_tf = peak_to_tf.groupby("gene").sum().applymap(lambda x: np.where(x > 0, 1, 0))
-    # gene_to_tf.columns = gene_to_tf.columns.str.upper()
-
-    # Convert gene-to-TF matrix to edges
-    gene_to_tf_onehot = gene_to_tf.groupby(level=0, axis=1).sum().applymap(lambda x: np.where(x > 0, 1, 0))
-    basal_grn = _matrix_to_edge(gene_to_tf_onehot.T)
+    basal_grn = _build_gene_tf_edges(filtered_motif_score, filtered_peak_gene_corrs)
 
     logg.debug(basal_grn.head())
 
@@ -244,11 +186,9 @@ def chromatin_constraint(
         raise ValueError(f"{layer} not found in adata.layers.")
 
     # Filter and normalize adata
-    adata.X = adata.layers[layer].copy()
-    logg.debug(adata.X.A)
     adata_fil = adata[:, gene_selected].copy()
-    logg.debug(adata_fil.X.A)
-    del adata_fil.uns["log1p"]
+    adata_fil.X = adata_fil.layers[layer].copy()
+    adata_fil.uns.pop("log1p", None)
 
     sc.pp.normalize_total(adata_fil, target_sum=1e4)
     sc.pp.log1p(adata_fil)
@@ -297,13 +237,11 @@ def chromatin_constraint(
         adata_fil.uns["basal_grn"] = basal_grn_filtered
 
     # Create a matrix for the chromatin constraint
-    chrom_constraint = _edge_to_matrix(
-        basal_grn_filtered,
-        adata_fil[:, adata_fil.var["is_reg"]].var_names,
-        adata_fil[:, adata_fil.var["is_target"]].var_names,
-    )
+    reg_names = adata_fil[:, adata_fil.var["is_reg"]].var_names
+    tgt_names = adata_fil[:, adata_fil.var["is_target"]].var_names
+    chrom_constraint = _edges_to_binary_matrix(basal_grn_filtered, reg_names, tgt_names)
 
-    return adata_fil, chrom_constraint.values
+    return adata_fil, chrom_constraint
 
 
 @d.dedent
@@ -346,7 +284,9 @@ def import_basalGRN(
         basal_grn["Score"] = 1
 
     all_genes = pd.concat([basal_grn["TF"], basal_grn["Target"]]).unique()
-    if not isinstance(gene_selected, pd.DataFrame):
+    if gene_selected is None:
+        gene_selected = adata.var_names
+    elif not isinstance(gene_selected, pd.DataFrame):
         gene_selected = pd.Index(gene_selected)
     gene_selected = gene_selected.intersection(all_genes)
 
@@ -354,10 +294,10 @@ def import_basalGRN(
     if layer not in adata.layers.keys():
         raise ValueError(f"{layer} not found in adata.layers.")
 
-    adata.X = adata.layers[layer].copy()
-    adata_filtered = adata[:, adata.var_names.intersection(gene_selected)]
+    adata_filtered = adata[:, adata.var_names.intersection(gene_selected)].copy()
+    adata_filtered.X = adata_filtered.layers[layer].copy()
 
-    del adata_filtered.uns["log1p"]
+    adata_filtered.uns.pop("log1p", None)
     sc.pp.normalize_total(adata_filtered, target_sum=1e4)
     sc.pp.log1p(adata_filtered)
     sc.pp.neighbors(adata_filtered)
@@ -391,16 +331,9 @@ def import_basalGRN(
 
         console.print(table)
 
-    mat = np.zeros([adata_filtered.var["is_reg"].sum(), adata_filtered.var["is_target"].sum()])
-    df = pd.DataFrame(mat)
-
-    df.index = adata_filtered[:, adata_filtered.var["is_reg"]].var_names
-    df.columns = adata_filtered[:, adata_filtered.var["is_target"]].var_names
-
-    for _, row in basal_grn_filtered.iterrows():
-        df.loc[row["TF"], row["Target"]] = 1
-
-    basal_grn = df.values
+    reg_names = adata_filtered[:, adata_filtered.var["is_reg"]].var_names
+    tgt_names = adata_filtered[:, adata_filtered.var["is_target"]].var_names
+    basal_grn = _edges_to_binary_matrix(basal_grn_filtered, reg_names, tgt_names)
 
     return adata_filtered, basal_grn
 
@@ -436,52 +369,28 @@ def get_edgedf(
     pd.DataFrame
         Edge list DataFrame with columns ['TF', 'Target', 'score', 'lag_n'].
     """
-    # Copy the input matrices
-    mat_strength = deepcopy(ensemble_network_strength)
-    mat_activation = deepcopy(ensemble_network_activation)
-    mat_lag = deepcopy(multiscale_network)
+    mat_strength = np.asarray(ensemble_network_strength)
+    mat_activation = np.asarray(ensemble_network_activation)
+    mat_lag = np.asarray(multiscale_network)
 
-    # Convert the overall matrix to a DataFrame
-    mat_strength = pd.DataFrame(mat_strength)
+    tf_names = np.asarray(tf_names)
+    tg_names = np.asarray(tg_names)
 
-    # Convert tf_names and tg_names to numpy arrays
-    tf_names = np.array(tf_names)
-    tg_names = np.array(tg_names)
+    idx_reg, idx_target = np.nonzero(mat_strength)
 
-    num_regs = tf_names.shape[0]
-    num_targets = tg_names.shape[0]
+    data_dict = {
+        "TF": tf_names[idx_reg],
+        "Target": tg_names[idx_target],
+        "score": mat_strength[idx_reg, idx_target],
+        "signed_score": mat_activation[idx_reg, idx_target],
+    }
 
-    # Create an indicator matrix
-    mat_indicator_all = np.ones([num_regs, num_targets])
-
-    # Get the indices of non-zero elements
-    idx_reg, idx_target = np.where(mat_indicator_all)
-    idx = list(zip(idx_reg, idx_target, strict=False))
-
-    # Create the initial edges list DataFrame
-    edges_df = pd.DataFrame(
-        {
-            "TF": tf_names[idx_reg],
-            "Target": tg_names[idx_target],
-            "score": [mat_strength.iloc[row, col] for row, col in idx],
-            "signed_score": [mat_activation[row, col] for row, col in idx],
-        }
-    )
-
-    # Add lag columns to the edges list DataFrame
     for l in range(mat_lag.shape[0]):
-        _mat_lag = mat_lag[l, :, :]
-        _mat_lag = pd.DataFrame(_mat_lag)
-        edges_df[f"lag_{l+1}"] = [_mat_lag.iloc[row, col] for row, col in idx]
+        data_dict[f"lag_{l+1}"] = mat_lag[l, idx_reg, idx_target]
 
-    # Add the normalized lags to the edges list DataFrame
-    edges_df["norm_lags"] = [norm_lags[row, col] for row, col in idx]
+    data_dict["norm_lags"] = norm_lags[idx_reg, idx_target]
 
-    # Remove edges with Overall score == 0
-    edges_df = edges_df[edges_df.score != 0]
-
-    # Sort the DataFrame by Overall score in descending order
-    edges = edges_df.sort_values("score", ascending=False).reset_index(drop=True)
+    edges = pd.DataFrame(data_dict).sort_values("score", ascending=False).reset_index(drop=True)
 
     return edges
 

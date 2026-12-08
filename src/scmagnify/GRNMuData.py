@@ -114,13 +114,15 @@ class GRNMuData(MuData):
         if df.shape[1] < 3:
             raise ValueError("Invalid DataFrame: must have at least three columns.")
 
-        edges = df[df[score_key] > 0].copy()
-        G = nx.DiGraph()
-        for _, row in edges.iterrows():
-            regulator = row["TF"]
-            target = row["Target"]
-            attributes = {key: row[key] for key in row.index if key not in ("TF", "Target")}
-            G.add_edge(regulator, target, **attributes)
+        edges = df[df[score_key] > 0]
+        attr_cols = [c for c in edges.columns if c not in ("TF", "Target")]
+        G = nx.from_pandas_edgelist(
+            edges,
+            source="TF",
+            target="Target",
+            edge_attr=attr_cols if attr_cols else None,
+            create_using=nx.DiGraph,
+        )
 
         return G
 

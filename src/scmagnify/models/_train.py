@@ -18,7 +18,7 @@ from scmagnify import logging as logg
 from scmagnify.GRNMuData import GRNMuData
 from scmagnify.models._modules import MSNGC
 from scmagnify.models._utils import *
-from scmagnify.utils import _get_data_modal, d, filter_network
+from scmagnify.utils import _get_data_modal, _to_dense, d, filter_network
 
 if TYPE_CHECKING:
     from anndata import AnnData
@@ -95,6 +95,7 @@ class MAGNI:
         seed: int = 42,
         early_stopping: bool = True,
         patience: int = 20,
+        use_amp: bool = False,
         device: str = "cuda",
     ):
         """
@@ -115,6 +116,7 @@ class MAGNI:
         self.seed = seed
         self.early_stopping = early_stopping
         self.patience = patience
+        self.use_amp = use_amp
         self.device = device
 
         # Set random generator seed
@@ -176,8 +178,9 @@ class MAGNI:
         self.optimizer = optim.Adam(self.model.parameters(), lr=self.lr, weight_decay=self.weight_decay)
 
         self.scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-            self.optimizer, mode="min", factor=0.5, patience=patience / 2, verbose=True
+            self.optimizer, mode="min", factor=0.5, patience=max(1, int(patience // 2))
         )
+        self.scaler = torch.amp.GradScaler("cuda", enabled=bool(self.use_amp and self.device.type == "cuda"))
 
         self.criterion = loss.MSELoss()
 
@@ -193,7 +196,7 @@ class MAGNI:
         # Preprocess data.
         # sc.pp.neighbors(self.adata_fil, n_neighbors=30, use_rep=use_rep)
         AX = partial_ordering(self.adata_fil[:, self.adata_fil.var["is_reg"]], dyn=self.time_key, lag=self.lag)
-        Y = normalize_data(self.adata_fil[:, self.adata_fil.var["is_target"]].X.A)
+        Y = normalize_data(_to_dense(self.adata_fil[:, self.adata_fil.var["is_target"]].X))
         T = self.adata_fil.obs[self.time_key].values
 
         # Sort AX, Y, V by T
@@ -229,7 +232,12 @@ class MAGNI:
         return DataLoader(dataset, batch_size=self.batch_size, shuffle=shuffle)
 
     def _train_epoch(
-        self, model: nn.Module, AX: torch.Tensor, Y: torch.Tensor, T: torch.Tensor
+        self,
+        model: nn.Module,
+        AX: torch.Tensor,
+        Y: torch.Tensor,
+        T: torch.Tensor,
+        train_loader: DataLoader | None = None,
     ) -> tuple[float, float, float, float]:
         """
         Train model for one epoch.
@@ -244,6 +252,8 @@ class MAGNI:
             Target data tensor.
         T
             Time data tensor.
+        train_loader
+            Optional pre-built DataLoader to reuse across epochs.
 
         Returns
         -------
@@ -257,36 +267,57 @@ class MAGNI:
         train_loss_reg = 0.0
         train_loss_smooth = 0.0
 
-        for batch_idx, (AX_batch, Y_batch, T_batch) in enumerate(self._data_loader(AX, Y, T)):
-            AX, Y = AX_batch.to(self.device), Y_batch.to(self.device)
-            self.optimizer.zero_grad()
-            coeffs, Y_pred, _ = model(AX)
+        if train_loader is None:
+            train_loader = self._data_loader(AX, Y, T)
 
-            loss_mse = self.criterion(Y_pred, Y)
+        use_sparse = bool(getattr(model, "use_sparse_edges", False))
+        amp_enabled = bool(self.use_amp and self.device.type == "cuda")
+        n_pairs = max(1, self.n_reg * self.n_target)
 
-            # Compute regularisation loss.
-            # Sparsity-inducing penalty term
-            loss_reg = (1 - self.alpha) * torch.mean(
-                torch.mean(torch.norm(coeffs, dim=1, p=2), dim=0)
-            ) + self.alpha * torch.mean(torch.mean(torch.norm(coeffs, dim=1, p=1), dim=0))
+        batch_idx = 0
+        for batch_idx, (AX_batch, Y_batch, T_batch) in enumerate(train_loader):
+            AX_b = AX_batch.to(self.device, non_blocking=True)
+            Y_b = Y_batch.to(self.device, non_blocking=True)
+            T_b = T_batch.to(self.device, non_blocking=True)
 
-            # Temporal smoothness penalty term
-            T_idx = np.argsort(T_batch.detach().cpu().numpy())
-            T_plus1 = T_idx + 1
-            AX_Tplus1 = AX[np.where(np.isin(T_idx, T_plus1))[0], :, :]
+            self.optimizer.zero_grad(set_to_none=True)
 
-            coeffs_Tplus1, _, _ = self.model(AX_Tplus1)
+            with torch.amp.autocast("cuda", enabled=amp_enabled):
+                if use_sparse:
+                    coeffs, Y_pred, _ = model(AX_b, return_sparse=True)
+                else:
+                    coeffs, Y_pred, _ = model(AX_b)
 
-            loss_smooth = torch.norm(coeffs_Tplus1 - coeffs[np.isin(T_plus1, T_idx), :, :, :], p=2)
+                loss_mse = self.criterion(Y_pred, Y_b)
 
-            loss = loss_mse + self.lmbd * loss_reg + self.gamma * loss_smooth
-            train_loss += loss.item()
+                # Sparsity-inducing penalty term
+                if use_sparse:
+                    l2_sum = torch.norm(coeffs, dim=1, p=2).mean(dim=0).sum()
+                    l1_sum = torch.norm(coeffs, dim=1, p=1).mean(dim=0).sum()
+                    loss_reg = (1 - self.alpha) * (l2_sum / n_pairs) + self.alpha * (l1_sum / n_pairs)
+                else:
+                    loss_reg = (1 - self.alpha) * torch.mean(
+                        torch.mean(torch.norm(coeffs, dim=1, p=2), dim=0)
+                    ) + self.alpha * torch.mean(torch.mean(torch.norm(coeffs, dim=1, p=1), dim=0))
+
+                # Temporal smoothness penalty term (reuse batch coeffs directly on device)
+                if AX_b.shape[0] > 1:
+                    order = torch.argsort(T_b)
+                    coeffs_sorted = coeffs[order]
+                    loss_smooth = torch.norm(coeffs_sorted[1:] - coeffs_sorted[:-1], p=2)
+                else:
+                    loss_smooth = coeffs.new_tensor(0.0)
+
+                total_loss = loss_mse + self.lmbd * loss_reg + self.gamma * loss_smooth
+
+            train_loss += total_loss.item()
             train_loss_mse += loss_mse.item()
             train_loss_reg += self.lmbd * loss_reg.item()
             train_loss_smooth += self.gamma * loss_smooth.item()
 
-            loss.backward()
-            self.optimizer.step()
+            self.scaler.scale(total_loss).backward()
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
 
         return (
             train_loss / (batch_idx + 1),
@@ -306,15 +337,17 @@ class MAGNI:
         """
         self.model.init_weights()
         best_loss = np.inf
+        best_epoch = 0
         best_model = None
         history = {"train_loss": [], "train_loss_mse": [], "train_loss_reg": [], "train_loss_smooth": []}
+        train_loader = self._data_loader(self.AX, self.Y, self.T, shuffle=True)
 
         with Progress() as progress:
             task = progress.add_task("[cyan]Training...", total=self.max_iter)
 
             for epoch in range(self.max_iter):
                 train_loss, train_loss_mse, train_loss_reg, train_loss_smooth = self._train_epoch(
-                    self.model, self.AX, self.Y, self.T
+                    self.model, self.AX, self.Y, self.T, train_loader=train_loader
                 )
                 self.scheduler.step(train_loss)
 
@@ -336,15 +369,14 @@ class MAGNI:
                 if train_loss < best_loss:
                     best_loss = train_loss
                     best_epoch = epoch
-                    best_model = self.model.state_dict()
+                    best_model = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
 
                 if (self.early_stopping) and (epoch - best_epoch >= self.patience):
                     logg.info("Early stopping at epoch " + str(epoch))
                     break
 
-                torch.cuda.empty_cache()
-
-        self.model.load_state_dict(best_model)
+        if best_model is not None:
+            self.model.load_state_dict({k: v.to(self.device) for k, v in best_model.items()})
         self.model.history = history
 
         return self.model
@@ -377,31 +409,62 @@ class MAGNI:
         """
         logg.info("Starting regulation inference...")
         self.model.eval()
-        ## shape of coeffs_final: N × K x p x q
-        coeffs_total = np.zeros([self.AX.shape[0], self.AX.shape[1], self.AX.shape[2], self.Y.shape[1]])
-        with torch.no_grad():
-            for batch_idx, (AX, _, _) in enumerate(self._data_loader(self.AX, self.Y, self.T, shuffle=False)):
-                AX = AX.to(self.device)
-                coeffs, _, atten_w = self.model(AX)
-                coeffs = coeffs.permute(0, 1, 3, 2)
-                coeffs_total[batch_idx * self.batch_size : (batch_idx + 1) * self.batch_size, :, :, :] = (
-                    coeffs.detach().cpu().numpy()
-                )
+        use_sparse = bool(getattr(self.model, "use_sparse_edges", False))
+        n_cells, n_lags = self.AX.shape[0], self.AX.shape[1]
+        n_regs, n_targets = self.AX.shape[2], self.Y.shape[1]
+        atten_w = None
 
-        # Compute CV of the coefficients
-        if cv_thres is not None:
-            logg.info(f"Computing CV of the coefficients with {cv_thres}...")
-            cv_coeffs = np.std(coeffs_total, axis=0) / np.abs(np.mean(coeffs_total, axis=0))
-            # filter out the coefficients with CV less than cv_thres
-            cv_mask = np.expand_dims(cv_coeffs < cv_thres, axis=0)
-            coeffs_final = coeffs_total * cv_mask
+        if use_sparse:
+            n_edges = self.model.n_edges
+            coeffs_edges = np.zeros((n_cells, n_lags, n_edges), dtype=np.float32)
+            with torch.no_grad():
+                for batch_idx, (AX_batch, _, _) in enumerate(self._data_loader(self.AX, self.Y, self.T, shuffle=False)):
+                    AX_b = AX_batch.to(self.device)
+                    coeffs, _, atten_w = self.model(AX_b, return_sparse=True)
+                    start = batch_idx * self.batch_size
+                    end = start + AX_batch.shape[0]
+                    coeffs_edges[start:end] = coeffs.detach().cpu().numpy()
+
+            if cv_thres is not None:
+                logg.info(f"Computing CV of the coefficients with {cv_thres}...")
+                std_e = np.std(coeffs_edges, axis=0)
+                abs_mean_e = np.abs(np.mean(coeffs_edges, axis=0))
+                cv_e = np.divide(std_e, abs_mean_e, out=np.full_like(std_e, np.inf), where=abs_mean_e > 0)
+                coeffs_edges *= (cv_e < cv_thres)[np.newaxis, :, :]
+
+            median_signed_edges = np.median(coeffs_edges, axis=0)
+            median_abs_edges = np.median(np.abs(coeffs_edges), axis=0)
+
+            reg_idx = self.model.edge_reg_idx.detach().cpu().numpy()
+            tgt_idx = self.model.edge_target_idx.detach().cpu().numpy()
+            median_signed_coeffs = np.zeros((n_lags, n_regs, n_targets), dtype=np.float32)
+            median_abs_coeffs = np.zeros((n_lags, n_regs, n_targets), dtype=np.float32)
+            median_signed_coeffs[:, reg_idx, tgt_idx] = median_signed_edges
+            median_abs_coeffs[:, reg_idx, tgt_idx] = median_abs_edges
         else:
-            coeffs_final = coeffs_total
+            # shape of coeffs_total: N x K x p x q
+            coeffs_total = np.zeros((n_cells, n_lags, n_regs, n_targets), dtype=np.float32)
+            with torch.no_grad():
+                for batch_idx, (AX_batch, _, _) in enumerate(self._data_loader(self.AX, self.Y, self.T, shuffle=False)):
+                    AX_b = AX_batch.to(self.device)
+                    coeffs, _, atten_w = self.model(AX_b)
+                    coeffs = coeffs.permute(0, 1, 3, 2)
+                    start = batch_idx * self.batch_size
+                    end = start + AX_batch.shape[0]
+                    coeffs_total[start:end] = coeffs.detach().cpu().numpy()
 
-        median_signed_coeffs = np.median(coeffs_final, axis=0)  # Shape: (K, p, q)
-        median_abs_coeffs = np.median(np.abs(coeffs_final), axis=0)  # Shape: (K, p, q)
+            # Compute CV of the coefficients
+            if cv_thres is not None:
+                logg.info(f"Computing CV of the coefficients with {cv_thres}...")
+                std_c = np.std(coeffs_total, axis=0)
+                abs_mean_c = np.abs(np.mean(coeffs_total, axis=0))
+                cv_coeffs = np.divide(std_c, abs_mean_c, out=np.full_like(std_c, np.inf), where=abs_mean_c > 0)
+                coeffs_total *= (cv_coeffs < cv_thres)[np.newaxis, :, :, :]
 
-        multiscale_network = np.squeeze(median_signed_coeffs)
+            median_signed_coeffs = np.median(coeffs_total, axis=0)  # Shape: (K, p, q)
+            median_abs_coeffs = np.median(np.abs(coeffs_total), axis=0)  # Shape: (K, p, q)
+
+        multiscale_network = median_signed_coeffs
         ensemble_network_strength = np.max(median_abs_coeffs, axis=0)
         ensemble_network_activation = np.max(median_signed_coeffs, axis=0)
 
@@ -440,7 +503,7 @@ class MAGNI:
         # create GRNMuData Object
         gdata = GRNMuData(data=self.data.copy(), network=edges, tf_act=acts)
 
-        gdata["GRN"].var["mean_activity"] = gdata["GRN"].X.A.mean(axis=0)
+        gdata["GRN"].var["mean_activity"] = np.asarray(gdata["GRN"].X.mean(axis=0)).ravel()
 
         logg.debug(f"GRNMuData object: {gdata}")
 

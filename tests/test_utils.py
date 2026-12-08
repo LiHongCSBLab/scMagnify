@@ -120,3 +120,11 @@ def test_string_and_dict_helpers():
     assert _list_to_str(["A", "B", "C"]) == "A, B, C"
     assert _str_to_list("A, B, C") == ["A", "B", "C"]
     assert flatten_dict_values({"a": 1, "b": {"c": 2, "d": 3}}) == [1, 2, 3]
+
+
+def test_edge_to_matrix_accepts_score_and_Score():
+    edges = pd.DataFrame({"TF": ["TF0", "TF1"], "Target": ["TG1", "TG0"], "Score": [0.7, 0.4]})
+    mat = _edge_to_matrix(edges, rownames=["TF0", "TF1"], colnames=["TG0", "TG1"])
+    assert mat.loc["TF0", "TG1"] == pytest.approx(0.7)
+    assert mat.loc["TF1", "TG0"] == pytest.approx(0.4)
+    assert mat.loc["TF0", "TG0"] == pytest.approx(0.0)
