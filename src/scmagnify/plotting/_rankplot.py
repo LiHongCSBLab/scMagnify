@@ -159,8 +159,10 @@ def rankplot(
             dpi=dpi,
             sharex=sharex,
             sharey=sharey,
-            gridspec_kw={"wspace": wspace, "hspace": hspace} if wspace or hspace else None,
+            constrained_layout=not bool(wspace or hspace),
         )
+        if wspace or hspace:
+            fig.subplots_adjust(wspace=wspace, hspace=hspace)
         axes = np.atleast_1d(axes).flatten()
 
         # Plot each column
@@ -174,10 +176,7 @@ def rankplot(
         for i in range(n_plots, len(axes)):
             axes[i].axis("off")
 
-        # Adjust layout
-        fig.tight_layout()
-
         # Save or show
-        savefig_or_show("rankplot", save=save, show=show)
-        if not show:
+        savefig_or_show("rankplot", dpi=dpi, save=save, show=show)
+        if show is False:
             return fig, axes

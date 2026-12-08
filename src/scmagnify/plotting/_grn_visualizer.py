@@ -57,7 +57,7 @@ class GRNVisualizer:
         self.gdata: GRNMuData = gdata
 
         # --- Internal State Attributes ---
-        self._enet_df_cache: pd.DataFrame | None = None  # Caches the base triplet network
+        self._enet_df_cache: dict[str | None, pd.DataFrame] = {}  # Caches base triplet networks by net_key
         self.network_df: pd.DataFrame  # The filtered network to be plotted
         self.network_type: str = "triplet"  # Can be 'triplet' or 'bipartite'
         self.G: nx.DiGraph
@@ -83,75 +83,54 @@ class GRNVisualizer:
     def _build_triplet_df(self, net_key="filtered_network") -> pd.DataFrame:
         """
         Constructs the base TF-peak-gene triplet network (enet_df) from the gdata object.
-        The result is cached after the first execution to avoid redundant computations.
+        The result is cached per net_key after the first execution to avoid redundant computations.
 
         Returns
         -------
             pd.DataFrame: A DataFrame with columns ["TF", "peak", "gene"].
         """
-        if self._enet_df_cache is not None:
-            return self._enet_df_cache
+        if net_key in self._enet_df_cache:
+            return self._enet_df_cache[net_key]
 
         logg.info("Building base TF-peak-gene triplet network...")
 
-        # 1. Build a peak -> TFs mapping from motif scan data
-        motif_score = self.gdata.uns["motif_scan"]["motif_score"].copy()
-        motif_score["motif2factors"] = [_str_to_list(x) for x in motif_score["motif2factors"]]
+        # 1. Build a deduplicated (peak, TF) table from motif scan data without mutating gdata.uns
+        motif_score = self.gdata.uns["motif_scan"]["motif_score"]
+        motif_to_tfs: dict[str, list[str]] = {}
+        for motif_id, raw_factors in zip(motif_score["motif_id"], motif_score["motif2factors"], strict=False):
+            if motif_id not in motif_to_tfs:
+                factors = _str_to_list(raw_factors) if isinstance(raw_factors, str) else list(raw_factors)
+                motif_to_tfs[motif_id] = [str(tf) for tf in factors if str(tf)]
 
-        peak_list = motif_score["seqname"].unique()
-        multi_index_df = motif_score.set_index(["seqname", "motif_id"])
-        motif2factors = motif_score[["motif_id", "motif2factors"]]
-        motif2factors.set_index("motif_id", inplace=True)
+        peak_tf_pairs: set[tuple[str, str]] = set()
+        for seqname, motif_id in zip(motif_score["seqname"], motif_score["motif_id"], strict=False):
+            for tf in motif_to_tfs.get(motif_id, ()):
+                peak_tf_pairs.add((seqname, tf))
 
-        motif_to_tfs = {}
-        for motif_id, motif2factor in motif2factors.iterrows():
-            motif_to_tfs[motif_id] = motif2factor["motif2factors"]
+        peak_tf_df = pd.DataFrame(list(peak_tf_pairs), columns=["peak", "TF"])
 
-        tf_onehot_list = []
-
-        for peak in peak_list:
-            motifs = multi_index_df.loc[peak].index
-            tfs = []
-            for motif in motifs:
-                tfs += motif_to_tfs[motif]
-            tfs = np.unique(tfs)
-            series = pd.Series(np.repeat(1, len(tfs)), index=tfs)
-            tf_onehot_list.append(series)
-
-        tf_onehot = pd.concat(tf_onehot_list, axis=1, sort=True).transpose().fillna(0).astype(int)
-        tf_onehot.index = peak_list
-
-        # 2. Combine with peak-gene correlations
+        # 2. Combine with filtered peak-gene correlations
         filtered_corrs = self.gdata.uns["peak_gene_corrs"]["filtered_corrs"]
-        peak_to_tf_df = pd.merge(filtered_corrs, tf_onehot, left_on="peak", right_index=True)
+        if "peak" not in filtered_corrs.columns:
+            filtered_corrs = filtered_corrs.reset_index()
+        corrs_sub = filtered_corrs.loc[
+            (filtered_corrs["cor"] > 0.1) & (filtered_corrs["pval"] < 0.05),
+            ["peak", "gene"],
+        ].drop_duplicates()
 
-        # 3. Filter by correlation and p-value thresholds
-        peak_to_tf_filtered = peak_to_tf_df[(peak_to_tf_df["cor"] > 0.1) & (peak_to_tf_df["pval"] < 0.05)].copy()
-
-        # 4. Convert the wide TF matrix to a long format (TF, peak, gene)
-        df_reset = peak_to_tf_filtered.reset_index()
-        id_vars = ["peak", "gene"]
-        value_vars = df_reset.columns[4:]
-
-        df_long = df_reset.melt(id_vars=id_vars, value_vars=value_vars, var_name="TF", value_name="regulates")
-
-        enet_df = df_long[df_long["regulates"] == 1][["TF", "peak", "gene"]].reset_index(drop=True)
+        enet_df = pd.merge(peak_tf_df, corrs_sub, on="peak", how="inner")[["TF", "peak", "gene"]]
 
         if net_key:
             logg.info(f"Filtering triplet network using '{net_key}' from gdata.uns...")
-
             network = self.gdata.uns[net_key].iloc[:, :3].copy()
             network.columns = ["TF", "gene", "score"]
-            network_fil = network.query("score > 0")
+            network_fil = network[network["score"] > 0][["TF", "gene"]].drop_duplicates()
+            enet_df = pd.merge(enet_df, network_fil, on=["TF", "gene"], how="inner")
 
-            enet_df_fil = pd.merge(enet_df, network_fil[["TF", "gene"]], on=["TF", "gene"], how="inner")
-
-        # After filtering, update enet_df to the filtered version
-        enet_df = enet_df_fil
-
+        enet_df = enet_df.reset_index(drop=True)
         logg.info(f"Base network constructed with {len(enet_df)} TF-peak-gene relationships.")
-        self._enet_df_cache = enet_df
-        return self._enet_df_cache
+        self._enet_df_cache[net_key] = enet_df
+        return enet_df
 
     def prepare_network(
         self,
@@ -180,7 +159,7 @@ class GRNVisualizer:
         net_for_plot: pd.DataFrame
 
         if regulon:
-            print(f"Filtering network based on Regulon '{regulon}'...")
+            logg.info(f"Filtering network based on Regulon '{regulon}'...")
             regulon_tf = self.gdata["Regulon"].varm["TF_loadings"].T > 0.0
             regulon_tg = self.gdata["Regulon"].varm["TG_loadings"].T > 0.0
 
@@ -362,13 +341,11 @@ class GRNVisualizer:
 
         if self.network_type == "triplet":
             self.ccre_nodes_set = set(self.network_df["cCRE"])
-            for _, row in self.network_df.iterrows():
-                self.G.add_edge(row["TF"], row["cCRE"])
-                self.G.add_edge(row["cCRE"], row["Target"])
+            self.G.add_edges_from(zip(self.network_df["TF"], self.network_df["cCRE"], strict=False))
+            self.G.add_edges_from(zip(self.network_df["cCRE"], self.network_df["Target"], strict=False))
         else:  # Bipartite
             self.ccre_nodes_set = set()
-            for _, row in self.network_df.iterrows():
-                self.G.add_edge(row["TF"], row["Target"])
+            self.G.add_edges_from(zip(self.network_df["TF"], self.network_df["Target"], strict=False))
 
         self.tf_nodes = sorted(self.tf_nodes_set)
         self.ccre_nodes = sorted(self.ccre_nodes_set)
@@ -788,7 +765,7 @@ class GRNVisualizer:
 
         # Adjust only the target texts, considering fixed TF labels as obstacles
         if target_texts:
-            print(f"Adjusting {len(target_texts)} external target labels to prevent overlap...")
+            logg.debug(f"Adjusting {len(target_texts)} external target labels to prevent overlap...")
             adjust_text(target_texts, ax=ax, add_objects=fixed_text_objects)
 
     def _draw_smooth_hull_shadow(
@@ -829,7 +806,7 @@ class GRNVisualizer:
             # Close the loop by appending the first point to the end
             x, y = (
                 np.append(expanded_points[:, 0], expanded_points[0, 0]),
-                np.append(expanded_points[:, 1], expanded_points[1, 1]),
+                np.append(expanded_points[:, 1], expanded_points[0, 1]),
             )
 
             # Generate the B-spline representation
@@ -850,7 +827,7 @@ class GRNVisualizer:
             ax.add_patch(smooth_shadow)
 
         except Exception as e:
-            print(f"Warning: Could not draw highlight shadow. Reason: {e}")
+            logg.warning(f"Could not draw highlight shadow. Reason: {e}")
 
     def _create_continuous_mapping(
         self,
@@ -862,12 +839,12 @@ class GRNVisualizer:
         varm_key: tuple[str, str] | None = None,
         map_range: tuple[float, float] | str = (0.5, 3.0),
         transform: str = "mean",
-    ) -> dict[str, float | str]:
+    ) -> tuple[dict[str, float | str], float | None, float | None]:
         """
         Creates a continuous mapping from numerical data to a visual property.
         """
         if not nodes_with_suffixes:
-            return {}
+            return {}, None, None
 
         # Import the specified utility functions
         from scmagnify.utils import _get_data_modal, _get_X, _validate_varm_key
@@ -897,7 +874,7 @@ class GRNVisualizer:
                     logg.warning(
                         f"No data found for the specified nodes in modal='{modal}', layer='{layer}'. Cannot create mapping."
                     )
-                    return {}
+                    return {}, None, None
 
             elif varm_key and not layer and not var_key:
                 varm_0, varm_1 = varm_key
@@ -912,13 +889,13 @@ class GRNVisualizer:
 
             if values is None or values.empty:
                 logg.warning(f"No data found for the specified nodes in modal='{modal}'. Cannot create mapping.")
-                return {}
+                return {}, None, None
 
         except Exception as e:
             logg.warning(
                 f"Could not retrieve data for continuous mapping (modal='{modal}', layer='{layer}'). Reason: {e}"
             )
-            return {}
+            return {}, None, None
 
         # 4. Normalize the aggregated values to a [0, 1] range
         min_val, max_val = values.min(), values.max()
@@ -989,68 +966,69 @@ class GRNVisualizer:
         logg.info(f"Added continuous mapping for '{node_type}' node '{visual_property}'.")
         return self
 
-    def _draw_continuous_legends(self, fig: matplotlib.figure.Figure, legend_configs: list[dict]):
+    def _draw_continuous_legends(
+        self,
+        fig: matplotlib.figure.Figure,
+        legend_configs: list[dict],
+        start_y: float = 0.88,
+        x_left: float = 0.76,
+    ) -> float:
         """
-        Draws legends for all configured continuous mappings on the figure.
-        This version uses pre-calculated values to ensure consistency with the plot.
+        Draws legends for all configured continuous mappings in a non-overlapping right-hand rail.
+        Returns the remaining y-coordinate below the last drawn legend.
         """
-        # Start positioning legends from the bottom of the figure and move upwards
-        legend_y_pos = 0.05
-        spacing = 0.08  # Vertical space for each legend
+        current_top = start_y
 
-        for i, config in enumerate(legend_configs):
-            # Calculate the bottom position for the current legend's axis
-            current_y_pos = legend_y_pos + i * spacing
-
+        for config in legend_configs:
             if config["type"] == "size":
-                # --- Draw a Size Legend using Pre-calculated Sizes ---
-                # cax = fig.add_axes([0.10, current_y_pos, 0.25, 0.1])
-                cax = fig.add_axes([0.05, current_y_pos, 0.25, 0.08])
+                block_height = 0.10
+                bottom_y = max(0.04, current_top - block_height)
+                cax = fig.add_axes([x_left, bottom_y, 0.21, block_height])
                 cax.axis("off")
                 cax.set_xlim(0, 1)
                 cax.set_ylim(0, 1)
 
                 title = config["label"]
-                cax.text(0.0, 1.0, title, transform=cax.transAxes, fontsize=10, va="bottom", ha="left", weight="bold")
+                cax.text(0.0, 0.96, title, transform=cax.transAxes, fontsize=9, va="top", ha="left", weight="bold")
 
-                # Directly use the pre-calculated labels and sizes
                 legend_points = config["legend_points"]
-                final_labels = sorted(legend_points.keys())
-                mapped_sizes = [legend_points[lbl] for lbl in final_labels]
-                mapped_sizes = [s * 5 for s in mapped_sizes]  # Scale sizes for visibility
+                items = sorted(legend_points.items(), key=lambda kv: kv[0][0])
+                final_labels = [lbl for (_, lbl), _ in items]
+                mapped_sizes = [sz * 5 for _, sz in items]
 
-                # Draw the circles
                 num_points = len(final_labels)
-                x_coords = np.linspace(0.1, 0.5, num_points) if num_points > 1 else [0.5]
+                x_coords = np.linspace(0.12, 0.82, num_points) if num_points > 1 else [0.45]
                 cax.scatter(
                     x_coords,
-                    [0.6] * num_points,
+                    [0.52] * num_points,
                     s=mapped_sizes,
                     facecolor="white",
                     edgecolor="black",
-                    alpha=0.7,
-                    linewidths=1,
+                    alpha=0.8,
+                    linewidths=0.9,
                 )
 
-                # Add integer text labels
                 for j, label in enumerate(final_labels):
-                    cax.text(x_coords[j], 0.2, str(label), ha="center", va="center", fontsize=10)
+                    cax.text(x_coords[j], 0.12, str(label), ha="center", va="center", fontsize=8)
+
+                current_top = bottom_y - 0.03
 
             elif config["type"] == "color":
-                # --- Draw a Colorbar Legend (logic is unchanged) ---
-                cax = fig.add_axes([0.05, current_y_pos, 0.15, 0.02])
+                bar_height = 0.025
+                bottom_y = max(0.06, current_top - 0.06)
+                cax = fig.add_axes([x_left, bottom_y, 0.19, bar_height])
 
                 title = config["label"]
-                cax.text(0.5, 1.6, title, ha="center", va="bottom", transform=cax.transAxes, fontsize=10, weight="bold")
+                cax.text(0.0, 1.35, title, ha="left", va="bottom", transform=cax.transAxes, fontsize=9, weight="bold")
 
                 cmap = plt.get_cmap(config["map_range"])
                 norm = mpl.colors.Normalize(vmin=config["data_min"], vmax=config["data_max"])
                 cb = mpl.colorbar.ColorbarBase(cax, cmap=cmap, norm=norm, orientation="horizontal")
+                cb.ax.tick_params(labelsize=8)
 
-                cb.ax.tick_params(labelsize=9)
-                # for label in cb.ax.get_xticklabels():
-                #     label.set_rotation(45)
-                #     label.set_ha('right')
+                current_top = bottom_y - 0.05
+
+        return current_top
 
     def _draw_cluster_wedges(
         self,
@@ -1076,6 +1054,8 @@ class GRNVisualizer:
             show_cluster_labels (bool): If True, adds a text label for each cluster.
         """
         from matplotlib.patches import Wedge
+
+        cluster_label_map = cluster_label_map or {}
 
         # Iterate through each cluster to draw its background wedge
         for cluster_id in ordered_clusters:
@@ -1375,18 +1355,19 @@ class GRNVisualizer:
                                 data_min + 0.75 * (data_max - data_min),
                                 data_max,
                             ]
+                            use_int = (data_max - data_min) >= 3.0
 
                             for val in data_points_to_show:
-                                label = int(round(val))
-                                if label not in legend_points_for_drawing:
-                                    # Re-run the scaling logic for this specific value to get the exact size
+                                label = str(int(round(val))) if use_int else f"{val:.2g}"
+                                key = (float(val), label)
+                                if not any(k[1] == label for k in legend_points_for_drawing):
                                     if data_max > data_min:
                                         normalized_val = (val - data_min) / (data_max - data_min)
                                     else:
                                         normalized_val = 0.5
                                     min_size, max_size = config["map_range"]
                                     calculated_size = min_size + normalized_val * (max_size - min_size)
-                                    legend_points_for_drawing[label] = calculated_size
+                                    legend_points_for_drawing[key] = calculated_size
 
                             legend_configs.append(
                                 {
@@ -1575,10 +1556,15 @@ class GRNVisualizer:
 
                 # English comment: Add the selected circle patches to the axes
                 for r in radii_to_draw:
-                    ax.add_patch(Circle((0, 0), r, fill=False, linestyle="--", color="gray", alpha=0.5))
+                    ax.add_patch(Circle((0, 0), r, fill=False, linestyle="--", color="gray", alpha=0.5, zorder=0))
 
+                has_cluster_legend = bool(draw_cluster_wedges and self.network_type == "triplet")
+                if legend_configs or has_cluster_legend:
+                    fig.subplots_adjust(left=0.02, right=0.73, top=0.90, bottom=0.04)
+
+                next_y = 0.88
                 if legend_configs:
-                    self._draw_continuous_legends(fig, legend_configs)
+                    next_y = self._draw_continuous_legends(fig, legend_configs, start_y=next_y, x_left=0.76)
 
                 if draw_cluster_wedges and self.network_type == "triplet":
                     from matplotlib.patches import Patch  # Import Patch for custom legends
@@ -1596,7 +1582,7 @@ class GRNVisualizer:
                         color = target_colors[cluster_color_map[cluster_id]]
                         legend_proxies.append(Patch(color=color, alpha=0.6, label=f"{term_label}: {cluster_id}"))
 
-                    print("Drawing cluster background wedges...")
+                    logg.debug("Drawing cluster background wedges...")
                     with mpl.rc_context(rc_params):
                         self._draw_cluster_wedges(
                             ax,
@@ -1605,27 +1591,11 @@ class GRNVisualizer:
                             cluster_color_map,
                             target_colors,
                             show_cluster_labels=draw_cluster_labels,
-                            cluster_label_map=cluster_label_map,  # <-- Pass the new map here
+                            cluster_label_map=cluster_label_map,
                         )
 
                     if legend_proxies:
-                        # ax.legend(
-                        #     handles=legend_proxies,
-                        #     loc='lower right',
-                        #     fontsize=legend_fontsize,
-                        #     title='Cluster Terms',
-                        #     title_fontsize=legend_fontsize + 1
-                        # )
-
-                        # format enrichment terms "B_CELL_ACTIVATION" to "B Cell Activation"
-
                         for proxy in legend_proxies:
-                            # parts = proxy.get_label().split("_", 1)
-                            # if len(parts) == 2:
-                            #     prefix, rest = parts
-                            #     rest = rest.replace("_", " ").title()
-                            #     proxy.set_label(f"{prefix}: {rest}")
-
                             parts = proxy.get_label().split(": ", 1)
                             if len(parts) == 2:
                                 prefix, rest = parts
@@ -1637,17 +1607,18 @@ class GRNVisualizer:
 
                         fig.legend(
                             handles=legend_proxies,
-                            loc="lower right",
+                            loc="upper left",
+                            bbox_to_anchor=(0.76, max(0.25, next_y)),
                             fontsize=legend_fontsize,
                             title="Enrichment Terms",
+                            frameon=False,
                         )
-                        fig.tight_layout(rect=[0, 0.1, 1, 1.3])
 
                 ax.set_title(title, fontsize=title_fontsize, fontweight="normal", fontstyle="normal", pad=20)
                 ax.set_aspect("equal")
                 ax.axis("off")
 
-                savefig_or_show("network", save=save, show=show)
+                savefig_or_show("network", dpi=dpi, save=save, show=show)
                 if show is False:
                     return fig, ax
 

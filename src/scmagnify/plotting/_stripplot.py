@@ -102,7 +102,7 @@ def stripplot(
             values = [col for col in values if col in df_sorted.columns]
 
         # Select the top n_top genes
-        top_genes = df_sorted.head(n_top)
+        top_genes = df_sorted.head(n_top).copy()
         top_genes["Gene"] = top_genes.index  # Add a "Gene" column for y-axis labels
 
         # Create PairGrid
@@ -114,7 +114,6 @@ def stripplot(
             height=6,
             aspect=0.3,
             palette=cmap,
-            **kwargs,
         )
 
         # Draw a dot plot using the stripplot function
@@ -166,23 +165,22 @@ def stripplot(
             ax.xaxis.grid(False)
             ax.yaxis.grid(True)
 
+        # Remove unnecessary spines
+        sns.despine(left=True, bottom=True)
+
+        # Adjust the width space between subplots BEFORE placing colorbar
+        g.figure.subplots_adjust(wspace=wspace)
+
         # Add colorbar
         if colorbar:
             cmap_obj = plt.get_cmap(cmap)
             norm = plt.Normalize(top_genes[hue].min(), top_genes[hue].max())
             sm = plt.cm.ScalarMappable(cmap=cmap_obj, norm=norm)
             sm.set_array([])
-            # Adjust the subplot layout to make room for the colorbar
             bbox = g.figure.get_axes()[-1].get_position()
             cbar_ax = g.figure.add_axes([bbox.x1 + 0.04, bbox.y0, 0.02, bbox.height])
             cbar = g.figure.colorbar(sm, cax=cbar_ax, orientation="vertical")
             cbar.set_label(_format_title(hue), rotation=270, labelpad=15)
-
-        # Remove unnecessary spines
-        sns.despine(left=True, bottom=True)
-
-        # Adjust the width space between subplots
-        g.figure.subplots_adjust(wspace=wspace)
 
         if not hasattr(g, "axes"):
             raise RuntimeError("Failed to create PairGrid axes. Please check your input parameters.")
@@ -192,5 +190,5 @@ def stripplot(
 
         # Save or show
         savefig_or_show("stripplot", save=save, show=show)
-        if (save and show) is False:
+        if show is False:
             return g

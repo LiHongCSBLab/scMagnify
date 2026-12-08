@@ -12,6 +12,7 @@ import pandas as pd
 import seaborn as sns
 from scipy.sparse import issparse
 
+from scmagnify import logging as logg
 from scmagnify.plotting._utils import (
     _convolve,
     _gam,
@@ -38,6 +39,42 @@ if TYPE_CHECKING:
 __all__ = ["trendplot", "plot_trend_grid"]
 
 
+def _resolve_norm_method(normalize: bool | str) -> str | None:
+    if normalize is False:
+        return None
+    if normalize is True or normalize == "minmax":
+        return "minmax"
+    if normalize == "zscore":
+        return "zscore"
+    raise ValueError("normalize must be True, False, 'minmax', or 'zscore'.")
+
+
+def _normalize_trend(
+    df_s: pd.DataFrame,
+    df_stds: pd.DataFrame | None,
+    method: str,
+) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    if method == "minmax":
+        max_val, min_val = df_s.max(), df_s.min()
+        range_val = max_val - min_val
+        df_s_norm = (df_s - min_val) / range_val if range_val.all() > 0 else df_s.copy()
+        if df_stds is not None:
+            df_stds_norm = df_stds / range_val if (range_val > 0).all() else df_stds
+        else:
+            df_stds_norm = None
+    elif method == "zscore":
+        mean_val = df_s.mean()
+        std_val = df_s.std()
+        df_s_norm = (df_s - mean_val) / std_val if (std_val > 0).all() else df_s.copy()
+        if df_stds is not None:
+            df_stds_norm = df_stds / std_val if (std_val > 0).all() else df_stds
+        else:
+            df_stds_norm = None
+    else:
+        raise ValueError(f"Unknown normalization method: {method!r}.")
+    return df_s_norm, df_stds_norm
+
+
 @d.dedent
 def trendplot(
     data: AnnData | MuData | GRNMuData,
@@ -47,7 +84,8 @@ def trendplot(
     tkey_cmap: str = "Spectral_r",
     col_color: str | list[str] | None = None,
     smooth_method: Literal["gam", "convolve", "polyfit", "none"] = "gam",
-    normalize: bool = True,
+    normalize: bool | Literal["minmax", "zscore"] = True,
+    ylim: tuple[float, float] | None = None,
     mask: float = 0.05,
     n_convolve: int = 5,
     n_splines: int = 10,
@@ -90,6 +128,10 @@ def trendplot(
         Observation key(s) to color the background of the plot.
     %(smooth_method)s
     %(normalize)s
+    ylim
+        Custom y-axis limits ``(ymin, ymax)`` for the trend curve area. Useful with
+        ``normalize='zscore'`` to fix the visible range (annotation bars are placed
+        outside these bounds automatically). Ignored when ``None``.
     mask
         Proportion of cells to mask at both ends of the pseudotime_bins.
     %(n_convolve)s
@@ -136,12 +178,15 @@ def trendplot(
         adata = _get_data_modal(data, modal="RNA")
 
         tkey = sortby
-        time = adata.obs[tkey].values
-        time = time[np.isfinite(time)]
+        raw_time = np.asarray(adata.obs[tkey].values, dtype=float)
+        valid_mask = np.isfinite(raw_time)
+        valid_obs = adata.obs_names[valid_mask]
+        time = raw_time[valid_mask]
 
         # Sort cells by time
         time_index = np.argsort(time)
         time_sorted_raw = time[time_index]
+        sorted_obs = valid_obs[time_index]
 
         dict_s = {}
 
@@ -156,6 +201,10 @@ def trendplot(
         else:
             # Default color palette if none is provided
             palette = sns.color_palette("tab10")
+
+        norm_method = _resolve_norm_method(normalize)
+        y_data_min = np.inf
+        y_data_max = -np.inf
 
         color_idx = 0
         for i, (var, modalities) in enumerate(var_dict.items()):
@@ -174,9 +223,7 @@ def trendplot(
 
             for modal, layer in modalities:
                 time_sorted = time_sorted_raw.copy()
-                if modal not in data.mod:
-                    raise ValueError(f"Modal {modal} not found in MuData object.")
-                adata_mod = data.mod[modal]
+                adata_mod = _get_data_modal(data, modal)
                 if var not in adata_mod.var_names:
                     raise ValueError(f"Variable {var} not found in {modal} modality.")
 
@@ -184,8 +231,8 @@ def trendplot(
                 if layer == "log1p_norm":
                     log1p_norm = True
 
-                # Get the data matrix
-                adata_sorted = adata_mod[time_index, :].copy()
+                # Get the data matrix aligned to finite, sorted cells
+                adata_sorted = adata_mod[sorted_obs, :].copy()
                 var_bool = adata_sorted.var_names.isin([var])
                 X = _get_X(adata_sorted, var_filter=var_bool, layer=layer, output_type="ndarray")
 
@@ -212,15 +259,9 @@ def trendplot(
                 else:
                     df_s = df.copy()
 
-                if normalize:
-                    y_pred_raw = df_s[var].values.flatten()
-                    max_val, min_val = df_s.max(), df_s.min()
-                    range_val = max_val - min_val
-                    df_s = (df_s - min_val) / range_val if range_val.all() > 0 else df_s
-                    if df_stds is not None:
-                        # Also normalize the stds if they exist
-                        # df_stds = df_stds / range_val if range_val.all() > 0 else df_stds
-                        df_stds = df_stds / range_val if range_val[var] > 0 else df_stds
+                y_pred_raw = df_s[var].values.flatten()
+                if norm_method is not None:
+                    df_s, df_stds = _normalize_trend(df_s, df_stds, norm_method)
 
                 dict_s[var] = df_s
                 y_pred = df_s[var].values.flatten()
@@ -239,7 +280,8 @@ def trendplot(
                 )
                 if show_stds and df_stds is not None:
                     stds = df_stds[var].values.flatten()
-
+                    band_min = (y_pred - stds).min()
+                    band_max = (y_pred + stds).max()
                     ax.fill_between(
                         time_sorted_bins,
                         y_pred - stds,
@@ -248,6 +290,11 @@ def trendplot(
                         alpha=0.2,
                         linewidth=0,
                     )
+                else:
+                    band_min, band_max = y_pred.min(), y_pred.max()
+
+                y_data_min = min(y_data_min, band_min)
+                y_data_max = max(y_data_max, band_max)
 
                 if label_centroid:
                     # Calculate the centroid of the smoothed curve
@@ -280,16 +327,57 @@ def trendplot(
                     set_colors_for_categorical_obs(adata, col, palette)
                 col_color_data.append(interpret_colorkey(adata, col)[np.argsort(time)])
 
-        # plot the color bar
-        color_bar_height = 0.1
-        upper_bound = 1.1
-        lower_bound = -0.3
+        # Annotation bar layout (minmax uses fixed data coords; other modes scale with data span)
+        col_color_count = len(to_list(col_color)) if col_color is not None else 0
+
+        if ylim is not None:
+            data_lower, data_upper = ylim
+            if data_lower >= data_upper:
+                raise ValueError("ylim must be (ymin, ymax) with ymin < ymax.")
+            data_span = data_upper - data_lower
+            color_bar_height = 0.1 * data_span
+            bar_spacing = 0.05 * data_span
+            margin = 0.05 * data_span
+            tkey_gap = 0.1 * data_span
+            col_gap = 0.2 * data_span
+            col_color_stack = col_color_count * color_bar_height + max(0, col_color_count - 1) * bar_spacing
+            upper_bound = data_upper + tkey_gap
+            lower_bound = data_lower - col_gap - col_color_stack
+        elif norm_method == "minmax":
+            color_bar_height = 0.1
+            bar_spacing = 0.05
+            margin = 0.05
+            upper_bound = 1.1
+            lower_bound = -0.3
+        elif np.isfinite(y_data_min) and np.isfinite(y_data_max):
+            y_range = y_data_max - y_data_min
+            pad = max(0.05 * y_range, 0.1) if y_range > 0 else 0.5
+            data_lower = y_data_min - pad
+            data_upper = y_data_max + pad
+            data_span = data_upper - data_lower
+
+            # Match minmax proportions: bar height ≈ 10% of data span
+            color_bar_height = 0.1 * data_span
+            bar_spacing = 0.05 * data_span
+            margin = 0.05 * data_span
+            tkey_gap = 0.1 * data_span
+            col_gap = 0.2 * data_span
+            col_color_stack = col_color_count * color_bar_height + max(0, col_color_count - 1) * bar_spacing
+
+            upper_bound = data_upper + tkey_gap
+            lower_bound = data_lower - col_gap - col_color_stack
+        else:
+            color_bar_height = 0.1
+            bar_spacing = 0.05
+            margin = 0.05
+            upper_bound = 1.1
+            lower_bound = -0.3
 
         if show_tkey:
             ax.imshow(
                 np.array([time_sorted_bins]),
                 aspect="auto",
-                palette=tkey_cmap,
+                cmap=tkey_cmap,
                 interpolation="nearest",
                 extent=(
                     time_sorted_bins.min(),
@@ -301,55 +389,47 @@ def trendplot(
 
         if col_color is not None:
             for i, col_data in enumerate(col_color_data):
-                y = lower_bound + (i * (color_bar_height + 0.05))
-                for j, x in enumerate(time_sorted_bins):
-                    rect = plt.Rectangle(
-                        (x, y),
-                        width=(time_sorted_bins[1] - time_sorted_bins[0]),
-                        height=color_bar_height,
-                        alpha=0.8,
-                        color=col_data[j] if not issparse(col_data) else col_data.toarray()[j],
-                    )
-                    ax.add_patch(rect)
+                y = lower_bound + (i * (color_bar_height + bar_spacing))
+                arr = col_data.toarray() if issparse(col_data) else np.asarray(col_data)
+                if arr.ndim == 2:
+                    arr = arr[:, 0] if arr.shape[1] == 1 else arr.ravel()
+                rgba = np.asarray([mpl.colors.to_rgba(c, alpha=0.8) for c in arr], dtype=float)
+                ax.imshow(
+                    rgba[np.newaxis, :, :],
+                    aspect="auto",
+                    extent=[time_sorted_bins[0], time_sorted_bins[-1], y, y + color_bar_height],
+                    interpolation="nearest",
+                    zorder=1,
+                )
 
                 import matplotlib.transforms as transforms
 
                 blended_transform = transforms.blended_transform_factory(ax.transAxes, ax.transData)
-
-                title_text = f"{col_colors_names[i]}"
-                text_x_pos = 1.03
-                ha = "left"
-                if swap_x:
-                    # This part of original logic was flawed, text should always be on the outside
-                    # and alignment should change, not its coordinate system.
-                    # A fixed position is better.
-                    ha = "left"
-
                 ax.text(
-                    text_x_pos,
-                    y + color_bar_height / 2,  # Y is in data coords
-                    title_text,
-                    ha=ha,
+                    1.02,
+                    y + color_bar_height / 2,
+                    f"{col_colors_names[i]}",
+                    ha="left",
                     va="center",
-                    fontsize=13,
-                    transform=blended_transform,  # Use the correct blended transform
+                    fontsize=10,
+                    transform=blended_transform,
                 )
 
-        ax.set_ylim(lower_bound - 0.05, upper_bound + color_bar_height)
+        ax.set_ylim(lower_bound - margin, upper_bound + color_bar_height)
 
-        # --- START OF MODIFICATIONS ---
-        # Set title if provided
         if title:
             ax.set_title(title, fontsize=14)
-        # --- END OF MODIFICATIONS ---
 
-        ax.set_xlabel(tkey, fontsize=15)
-        ax.set_ylabel("Value")
-        ax.legend(loc="upper left", bbox_to_anchor=(1, 1), fontsize=10)
+        ax.set_xlabel(tkey, fontsize=12)
+        if norm_method == "zscore":
+            ax.set_ylabel("Z-score")
+        else:
+            ax.set_ylabel("Value")
+        ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=9, frameon=False)
 
         range_time = time_sorted_bins.max() - time_sorted_bins.min()
         padding = max(0.05, 0.05 * range_time)
-        ax.set_xlim(time_sorted_bins.min() - padding, time_sorted_bins.max())
+        ax.set_xlim(time_sorted_bins.min() - padding, time_sorted_bins.max() + padding)
 
         if swap_x:
             ax.invert_xaxis()
@@ -361,19 +441,19 @@ def trendplot(
             ax.set_xticks([np.round(time_sorted_bins.min(), 2)])
 
         ax.spines["bottom"].set_visible(True)
-        ax.tick_params(axis="x", length=10, color="black", labelsize=15, pad=5, width=1.5)
+        ax.tick_params(axis="x", length=6, color="black", labelsize=10, pad=4, width=1.0)
         ax.spines["bottom"].set_color("black")
-        ax.spines["bottom"].set_linewidth(1.5)
-        ax.spines["bottom"].set_position(("outward", 10))
+        ax.spines["bottom"].set_linewidth(1.0)
 
-        ax.set_yticks(np.arange(0, 1.2, 0.2))
+        if norm_method == "minmax":
+            ax.set_yticks(np.arange(0, 1.2, 0.2))
         sns.despine(ax=ax, left=False, bottom=False, right=True, top=True, offset=5, trim=True)
 
         # Only call layout, save, and show if the figure was created by this function
         if _figure_created_internally:
             plt.tight_layout()
-            savefig_or_show("trendplot", save=save, show=show)
-            if not show:
+            savefig_or_show("trendplot", dpi=dpi, save=save, show=show)
+            if show is False:
                 plt.close(fig)
 
     return ax
@@ -385,12 +465,13 @@ def plot_trend_grid(
     ncols: int = 3,
     sortby: str = "palantir_pseudotime",
     modalities: list[str] = None,
-    color_map: dict = ["#C53D26", "#CA5A03"],
+    color_map: list[str] | None = None,
     sharey: bool = True,
     show_stds: bool = True,
     subplot_size: tuple[int, int] = (6, 4),
     legend_title: str = "Modalities",
-    save: str = None,
+    save: str | None = None,
+    show: bool | None = None,
     **kwargs,
 ):
     """
@@ -399,106 +480,67 @@ def plot_trend_grid(
     This function automates the process of creating a figure with multiple subplots,
     calling scm.pl.trendplot for each variable, and adding a single, unified legend
     for the entire figure.
-
-    Parameters
-    ----------
-    data
-        The AnnData or MuData object containing the data.
-    var_names
-        A list of variable names (e.g., transcription factors) to plot.
-    ncols
-        The number of columns for the subplot grid. Defaults to 3.
-    sortby
-        The key in `data.obs` to sort the cells by (e.g., pseudotime).
-        Defaults to "palantir_pseudotime".
-    modalities
-        The modalities to plot for each variable. Defaults to ['RNA', 'GRN'].
-    sharey
-        Whether to share the Y-axis across all subplots. Defaults to True.
-    subplot_size
-        A tuple (width, height) specifying the size of each individual subplot.
-        Defaults to (6, 4).
-    legend_title
-        The title for the unified figure legend. Defaults to "Modalities".
-    **kwargs
-        Additional keyword arguments to be passed directly to scm.pl.trendplot.
-        For example, `col_color=["celltype"]`, `normalize=True`.
     """
-    # Use default modalities if not provided
     if modalities is None:
         modalities = ["RNA", "GRN"]
+    if color_map is None:
+        color_map = ["#C53D26", "#CA5A03"]
 
-    # Handle the case of an empty list to avoid errors
     if not var_names:
-        print("Warning: The list of variables to plot is empty. No plot will be generated.")
-        return
+        logg.warning("The list of variables to plot is empty. No plot will be generated.")
+        return None
 
-    # --- 1. Calculate grid dimensions and create figure ---
-    nrows = (len(var_names) + ncols - 1) // ncols  # Calculate number of rows needed
+    nrows = (len(var_names) + ncols - 1) // ncols
     total_plots = nrows * ncols
-
-    # Calculate figure size based on subplot size and grid dimensions
     figsize = (ncols * subplot_size[0], nrows * subplot_size[1])
 
     fig, axes = plt.subplots(nrows, ncols, figsize=figsize, sharey=sharey)
-
-    # Flatten axes array for easy iteration, handling single-row/col cases
     axes = np.atleast_1d(axes).flatten()
 
-    # --- 2. Loop through each variable and create its plot ---
     for i, var_name in enumerate(var_names):
         var_dictionary = {var_name: modalities}
-
-        # Call the trendplot function, passing the specific axis and kwargs
         current_ax = trendplot(
             data=data,
             var_dict=var_dictionary,
-            color_map=color_map,
+            palette=color_map,
             sortby=sortby,
             ax=axes[i],
             show_tkey=False,
             show_stds=show_stds,
             label_centroid=False,
-            show=False,  # Important: prevent showing plot inside the loop
+            show=False,
             title=var_name,
             **kwargs,
         )
 
-        # Tidy up subplots by removing unnecessary y-labels
-        if i % ncols != 0:  # If it's not the first plot in a row
+        if i % ncols != 0:
             current_ax.set_ylabel("")
 
-        # Remove individual legends to make way for a single figure legend
         if current_ax.get_legend() is not None:
             current_ax.get_legend().remove()
 
-    # --- 3. Clean up empty subplots ---
     for j in range(len(var_names), total_plots):
         fig.delaxes(axes[j])
 
-    # --- 4. Create a single, unified legend for the entire figure ---
     handles, labels = axes[0].get_legend_handles_labels()
-    # Clean up labels (e.g., from "RNA - PAX5" to "RNA")
     cleaned_labels = sorted({label.split(" - ")[0] for label in labels})
-
-    # Re-order handles to match the cleaned_labels if necessary
     handle_dict = {label.split(" - ")[0]: handle for label, handle in zip(labels, handles, strict=False)}
     ordered_handles = [handle_dict[lbl] for lbl in cleaned_labels]
 
     fig.legend(
         ordered_handles,
         cleaned_labels,
-        loc="upper right",
-        bbox_to_anchor=(1.0, 0.98),  # Adjust anchor to avoid overlap
+        loc="upper left",
+        bbox_to_anchor=(0.86, 0.95),
         title=legend_title,
-        fontsize=12,
-        title_fontsize=14,
+        fontsize=10,
+        title_fontsize=11,
+        frameon=False,
     )
-    if save:
-        plt.savefig(save, bbox_inches="tight", dpi=300)
-    # --- 5. Adjust layout and show the final plot ---
-    fig.tight_layout(rect=[0, 0, 0.98, 1])  # Make space for the legend
-    plt.show()
+    fig.tight_layout(rect=[0, 0, 0.85, 1])
+    savefig_or_show("trend_grid", save=save, show=show)
+    if show is False:
+        return fig, axes
 
 
 # def _gam(df, time_sorted, time_sorted_bins, n_splines, new_index, log1p_norm=False):

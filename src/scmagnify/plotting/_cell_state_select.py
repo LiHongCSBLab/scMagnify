@@ -125,60 +125,59 @@ def cell_state_select(
     # Extract lineages from the mask key
     lineages = adata.obsm[mask_key].keys()
 
-    # Set global style
-    sns.set_style("ticks")
-    # Create figure and GridSpec layout
-    fig = plt.figure(figsize=[20, 5 * len(lineages)])  # Adjust figure size
-    gs = GridSpec(
-        nrows=len(lineages),  # Number of rows equals the number of lineages
-        ncols=3,  # Three columns
-        width_ratios=[1, 2, 0.2],  # Column width ratios: UMAP (1), scatter plot (2), spacing (0.2)
-        wspace=0.4,  # Horizontal spacing between subplots
-    )
-
-    # Iterate over each lineage
-    for i, lin in enumerate(lineages):
-        # Get cell state masks and fate probabilities for the current lineage
-        cells = adata.obsm[mask_key][lin]
-        fate = adata.obsm[prob_key][lin]
-
-        # --------------------------
-        # Plot UMAP embedding
-        # --------------------------
-        ax_umap = fig.add_subplot(gs[i, 0])  # First column for UMAP
-        ax_umap = scm.pl.scatter(
-            adata,
-            basis=basis,
-            color=color,
-            title=f"{lin}",
-            add_outline=cells,
-            outline_width=(0.5, 1),
-            ax=ax_umap,
-            show=False,
-            legend_loc=False,
-            frameon=False,
+    # Create figure and GridSpec layout inside a local ticks context
+    with sns.axes_style("ticks"):
+        fig = plt.figure(figsize=[20, 5 * len(lineages)])  # Adjust figure size
+        gs = GridSpec(
+            nrows=len(lineages),  # Number of rows equals the number of lineages
+            ncols=3,  # Three columns
+            width_ratios=[1, 2, 0.2],  # Column width ratios: UMAP (1), scatter plot (2), spacing (0.2)
+            wspace=0.4,  # Horizontal spacing between subplots
         )
 
-        # --------------------------
-        # Plot scatter plot
-        # --------------------------
-        ax_scatter = fig.add_subplot(gs[i, 1])  # Second column for scatter plot
-        ax_scatter.scatter(adata.obs[time_key][cells], fate[cells], color=ct_colors[adata.obs[color][cells]], s=20)
+        # Iterate over each lineage
+        for i, lin in enumerate(lineages):
+            # Get cell state masks and fate probabilities for the current lineage
+            cells = adata.obsm[mask_key][lin]
+            fate = adata.obsm[prob_key][lin]
 
-        # Remove top and right spines
-        ax_scatter.spines["top"].set_visible(False)
-        ax_scatter.spines["right"].set_visible(False)
+            # --------------------------
+            # Plot UMAP embedding
+            # --------------------------
+            ax_umap = fig.add_subplot(gs[i, 0])  # First column for UMAP
+            ax_umap = scm.pl.scatter(
+                adata,
+                basis=basis,
+                color=color,
+                title=f"{lin}",
+                add_outline=cells,
+                outline_width=(0.5, 1),
+                ax=ax_umap,
+                show=False,
+                legend_loc=False,
+                frameon=False,
+            )
 
-        # Set scatter plot axis labels
-        ax_scatter.set_xlabel("Pseudotime", fontsize=16)
-        ax_scatter.set_ylabel("Fate Probabilities", fontsize=16)
+            # --------------------------
+            # Plot scatter plot
+            # --------------------------
+            ax_scatter = fig.add_subplot(gs[i, 1])  # Second column for scatter plot
+            ax_scatter.scatter(adata.obs[time_key][cells], fate[cells], color=ct_colors[adata.obs[color][cells]], s=20)
 
-    # Set global title
-    fig.suptitle("Cell State Selection Results", fontsize=20)
+            # Remove top and right spines
+            ax_scatter.spines["top"].set_visible(False)
+            ax_scatter.spines["right"].set_visible(False)
 
-    savefig_or_show("cell_state_select", save=save, show=show)
-    if show is False:
-        return fig
+            # Set scatter plot axis labels
+            ax_scatter.set_xlabel("Pseudotime", fontsize=16)
+            ax_scatter.set_ylabel("Fate Probabilities", fontsize=16)
+
+        # Set global title
+        fig.suptitle("Cell State Selection Results", fontsize=20)
+
+        savefig_or_show("cell_state_select", save=save, show=show)
+        if show is False:
+            return fig
 
 
 @d.dedent

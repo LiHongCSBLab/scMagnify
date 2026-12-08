@@ -12,6 +12,8 @@ import seaborn as sns
 from scmagnify.plotting._utils import _label_features, _setup_rc_params, savefig_or_show
 from scmagnify.utils import _get_data_modal, _validate_varm_key
 
+__all__ = ["dumbbellplot"]
+
 if TYPE_CHECKING:
     from anndata import AnnData
     from mudata import MuData
@@ -248,6 +250,11 @@ def dumbbellplot(
         if label_anchor == "midpoint":
             labels_to_plot = [g for g in genes_to_label if g in dfc_for_labels.index]
             y_coords = (dfc_for_labels.loc[labels_to_plot, col1] + dfc_for_labels.loc[labels_to_plot, col2]) / 2
+        elif label_anchor == "max":
+            labels_to_plot = [g for g in genes_to_label if g in dfc_for_labels.index]
+            y_coords = dfc_for_labels.loc[labels_to_plot].apply(
+                lambda r: r[col1] if r[col1] >= r[col2] else r[col2], axis=1
+            )
         else:  # 'max_abs'
             labels_to_plot = [g for g in genes_to_label if g in dfc_for_labels.index]
             y_coords = dfc_for_labels.loc[labels_to_plot].apply(
@@ -316,10 +323,10 @@ def dumbbellplot(
                 font_scale=font_scale,
             )
 
-        fig.tight_layout()
+    fig.tight_layout()
 
     # 4. Save or show the finalized plot
     savefig_or_show("dumbbellplot", save=save, show=show)
 
-    if not show:
+    if show is False:
         return fig, ax

@@ -108,21 +108,23 @@ def heatmap(
 
     # Get the data for the specified modality
     adata = _get_data_modal(data, modal)
+    if isinstance(var_names, str):
+        var_names = [var_names]
     var_names = [name for name in var_names if name in adata.var_names]
 
     # Get time and expression data
     tkey, xkey = kwargs.pop("tkey", sortby), kwargs.pop("xkey", layer)
-    time = adata.obs[tkey].values
-    time = time[np.isfinite(time)]
+    raw_time = np.asarray(adata.obs[tkey].values, dtype=float)
+    valid_mask = np.isfinite(raw_time)
+    adata_valid = adata[valid_mask, :]
+    time = raw_time[valid_mask]
 
     # Sort cells by time
     time_index = np.argsort(time)
     time_sorted = time[time_index]
-    adata_sorted = adata[time_index, :].copy()
+    adata_sorted = adata_valid[time_index, :].copy()
 
     # Get expression data for selected genes
-    # var_bool = [name in adata.var_names for name in var_names]
-    var_names = [name for name in var_names if name in adata.var_names]
     X = _get_X(adata_sorted, layer=xkey, var_filter=var_names, output_type="ndarray")
     df = pd.DataFrame(X, columns=var_names, index=adata_sorted.obs_names)
 
@@ -142,7 +144,7 @@ def heatmap(
     if sort:
         max_sort = np.argsort(np.argmax(df_s.values, axis=0))
         df_s = pd.DataFrame(df_s.values[:, max_sort], columns=df_s.columns[max_sort], index=df_s.index)
-    strings_to_categoricals(adata)
+    strings_to_categoricals(adata_sorted)
 
     # Add column annotations
     if col_annos is not None:
@@ -170,51 +172,51 @@ def heatmap(
             hgap=0.5,
             axis=1,
             verbose=0,
-            legend_kws={"fontfamily": "Arial", "fontstyle": "normal"},
+            legend_kws={"fontfamily": "sans-serif", "fontstyle": "normal"},
         )
-        kwargs["top_annotation"] = col_ha
+        kwargs.setdefault("top_annotation", col_ha)
 
     # Add row annotations for gene selection
     if selected_genes is not None:
-        row_df = df.apply(lambda x: x.name if x.name in selected_genes else None, axis=0)
-        row_df.name = "Selected"
+        selected_set = set(selected_genes)
+        row_df = pd.Series([g if g in selected_set else None for g in df.columns], index=df.columns, name="Selected")
         row_ha = HeatmapAnnotation(
             selected=anno_label(row_df, frac=0.3, colors="black", size=8),
             axis=0,
             verbose=0,
-            label_kws={"rotation": 0, "horizontalalignment": "left", "fontfamily": "Arial", "fontstyle": "normal"},
+            label_kws={"rotation": 0, "horizontalalignment": "left", "fontfamily": "sans-serif", "fontstyle": "normal"},
         )
-        kwargs["left_annotation"] = row_ha
+        kwargs.setdefault("left_annotation", row_ha)
 
     # Add column split for cell selection
     col_split_df = None
     if cell_selection is not None:
-        col_split_df = df.apply(lambda x: 1 if x.name in cell_selection else 0, axis=1)
-        col_split_df.name = "Selected"
+        cell_set = set(cell_selection)
+        col_split_df = pd.Series([1 if idx in cell_set else 0 for idx in df_s.index], index=df_s.index, name="Selected")
 
-    # Update kwargs for ClusterMapPlotter
-    kwargs.update(
-        {
-            "col_cluster": col_cluster,
-            "row_cluster": row_cluster,
-            "col_dendrogram": col_cluster,
-            "row_dendrogram": row_cluster,
-            "cmap": cmap,
-            "show_rownames": False,
-            "show_colnames": False,
-            "standard_scale": standard_scale,
-            "row_split": row_split,
-            "col_split": col_split_df,
-            "legend_vpad": 15,
-            "verbose": 0,
-        }
-    )
+    # Set default kwargs for ClusterMapPlotter without clobbering caller overrides
+    defaults = {
+        "col_cluster": col_cluster,
+        "row_cluster": row_cluster,
+        "col_dendrogram": col_cluster,
+        "row_dendrogram": row_cluster,
+        "cmap": cmap,
+        "show_rownames": False,
+        "show_colnames": False,
+        "standard_scale": standard_scale,
+        "row_split": row_split,
+        "col_split": col_split_df,
+        "legend_vpad": 15,
+        "verbose": 0,
+    }
+    for k, v in defaults.items():
+        kwargs.setdefault(k, v)
 
     # Plot the heatmap
     cm = ClusterMapPlotter(df_s.T, **kwargs)
 
     # Save or show the plot
-    savefig_or_show("heatmap", save=save, show=show)
+    savefig_or_show("heatmap", dpi=dpi, save=save, show=show)
     if show is False:
         return cm
 

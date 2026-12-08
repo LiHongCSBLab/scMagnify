@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-import subprocess
 from typing import TYPE_CHECKING, Literal
 
 import matplotlib as mpl
@@ -31,6 +29,29 @@ __all__ = ["GenomeViewer"]
 
 
 @d.dedent
+def _intervals_to_coverage(
+    starts: np.ndarray,
+    ends: np.ndarray,
+    region_start: int,
+    region_end: int,
+) -> np.ndarray:
+    """Compute exact per-base-pair coverage over [region_start, region_end) using a difference array."""
+    length = region_end - region_start
+    if length <= 0 or len(starts) == 0:
+        return np.zeros(max(0, length), dtype=np.float64)
+
+    s = np.clip(starts - region_start, 0, length)
+    e = np.clip(ends - region_start, 0, length)
+    valid = e > s
+    if not np.any(valid):
+        return np.zeros(length, dtype=np.float64)
+
+    diff = np.zeros(length + 1, dtype=np.int64)
+    np.add.at(diff, s[valid], 1)
+    np.add.at(diff, e[valid], -1)
+    return np.cumsum(diff[:-1], dtype=np.float64)
+
+
 class GenomeViewer:
     """
     A class to visualize genomic loci, including coverage tracks, gene annotations,
@@ -224,41 +245,51 @@ class GenomeViewer:
         frag_type: str,
         nfrags_key: str = "nFrags",
     ) -> pd.Series:
-        """Compute coverage for a given region and barcodes using bedtools."""
+        """Compute per-base-pair coverage for a given region and barcodes in memory."""
         import tabix
 
-        with open(f"{out_prefix}.bed", "w") as bed_file:
-            for sample in self.fragment_files:
-                tb = tabix.open(self.fragment_files[sample])
-                try:
-                    records = tb.querys(region)
-                except tabix.TabixError:
-                    logg.warning(f"Region '{region}' not found in sample '{sample}'. Skipping.")
-                    continue
-                for record in records:
-                    if record[3] not in barcodes[sample]:
-                        continue
-                    frag_len = int(record[2]) - int(record[1])
-                    if (frag_type == "NFR" and frag_len > 145) or (frag_type == "NUC" and frag_len <= 145):
-                        continue
-                    bed_file.write(f"{record[0]}\t{record[1]}\t{record[2]}\n")
-        with open(f"{out_prefix}.region.bed", "w") as bed_file:
-            bed_file.write(region.replace(":", "\t").replace("-", "\t") + "\n")
-        with open(f"{out_prefix}.coverage.bed", "w") as out_file:
-            subprocess.call(
-                ["bedtools", "coverage", "-a", f"{out_prefix}.region.bed", "-b", f"{out_prefix}.bed", "-d"],
-                stdout=out_file,
-            )
-        try:
-            df = pd.read_csv(f"{out_prefix}.coverage.bed", sep="\t", header=None)
-            if df.empty:
-                return pd.Series(dtype="float64")
-            coverage = pd.Series(df[4].values, index=df[1] + df[3] - 1)
-            coverage.attrs["chr"] = df[0][0]
-        except (pd.errors.EmptyDataError, IndexError):
+        chrom, coords = region.split(":")
+        region_start, region_end = (int(x) for x in coords.split("-"))
+        if region_end <= region_start:
             return pd.Series(dtype="float64")
+
+        starts: list[int] = []
+        ends: list[int] = []
+        for sample in self.fragment_files:
+            barcode_set = set(barcodes[sample]) if sample in barcodes.index else set()
+            if not barcode_set:
+                continue
+            tb = tabix.open(self.fragment_files[sample])
+            try:
+                records = tb.querys(region)
+            except tabix.TabixError:
+                logg.warning(f"Region '{region}' not found in sample '{sample}'. Skipping.")
+                continue
+            for record in records:
+                if record[3] not in barcode_set:
+                    continue
+                s = int(record[1])
+                e = int(record[2])
+                frag_len = e - s
+                if (frag_type == "NFR" and frag_len > 145) or (frag_type == "NUC" and frag_len <= 145):
+                    continue
+                starts.append(s)
+                ends.append(e)
+
+        if not starts:
+            return pd.Series(dtype="float64")
+
+        cov_vals = _intervals_to_coverage(
+            np.asarray(starts, dtype=np.int64),
+            np.asarray(ends, dtype=np.int64),
+            region_start,
+            region_end,
+        )
+        coverage = pd.Series(cov_vals, index=np.arange(region_start, region_end))
+        coverage.attrs["chr"] = chrom
+
         if smooth:
-            coverage = coverage.rolling(smooth, center=True).mean().fillna(coverage.iloc[smooth])
+            coverage = coverage.rolling(smooth, center=True).mean().bfill().ffill()
         if normalize:
             n_frags = sum(
                 self.adata.obs[nfrags_key][
@@ -268,9 +299,6 @@ class GenomeViewer:
             )
             norm = 1e6 / n_frags if n_frags > 0 else 0
             coverage *= norm
-        for file in [f"{out_prefix}.bed", f"{out_prefix}.coverage.bed", f"{out_prefix}.region.bed"]:
-            if os.path.exists(file):
-                os.unlink(file)
         return coverage
 
     # --- Plotting Methods for Individual Tracks ---
@@ -331,10 +359,7 @@ class GenomeViewer:
 
     def _plot_track_genes(self, genes: pr.PyRanges, ax: plt.Axes, **kwargs):
         """
-        Plot a gene track with exons and UTRs on a single horizontal line.
-
-        NOTE: This version does not handle overlapping genes; they will be drawn
-        on top of each other.
+        Plot a gene track with exons and UTRs using greedy lane packing to avoid overlapping genes.
         """
         if ax is None:
             ax = plt.gca()
@@ -348,57 +373,91 @@ class GenomeViewer:
         exon_height = kwargs.get("exon_height", 0.9)
         utr_height = kwargs.get("utr_height", 0.4)
 
-        # Loop through each unique gene and plot it at y=0
-        for gene_name in genes.df.gene_name.unique():
+        df_genes = genes.df
+        gene_spans = []
+        for gene_name in df_genes["gene_name"].unique():
             gene_pr = genes[genes.gene_name == gene_name]
+            gs, ge = int(gene_pr.Start.min()), int(gene_pr.End.max())
+            gene_spans.append((gs, ge, gene_name, gene_pr))
+        gene_spans.sort(key=lambda item: (item[0], item[1]))
 
-            gs, ge = gene_pr.Start.min(), gene_pr.End.max()
-            logg.debug(f"Plotting gene {gene_name} from {gs} to {ge}")
+        # Greedy interval lane packing with a small padding margin for gene labels
+        xlim = ax.get_xlim()
+        pad = max(1000.0, 0.03 * abs(xlim[1] - xlim[0]))
+        lane_ends: list[float] = []
+        lane_spacing = 2.2
 
-            # Plot the central intron line at y=0
-            ax.plot([gs, ge], [0, 0], color="black", linewidth=1.2)
+        for gs, ge, gene_name, gene_pr in gene_spans:
+            lane_idx = None
+            for idx, end_pos in enumerate(lane_ends):
+                if gs >= end_pos + pad:
+                    lane_idx = idx
+                    lane_ends[idx] = ge
+                    break
+            if lane_idx is None:
+                lane_idx = len(lane_ends)
+                lane_ends.append(ge)
 
-            # Plot UTRs, centered vertically at y=0
+            y_center = -lane_idx * lane_spacing
+            logg.debug(f"Plotting gene {gene_name} from {gs} to {ge} on lane {lane_idx}")
+
+            # Plot the central intron line
+            ax.plot([gs, ge], [y_center, y_center], color="black", linewidth=1.2)
+
+            # Plot UTRs centered at y_center
             utrs = gene_pr[gene_pr.Feature.astype(str).str.contains("utr")]
             if len(utrs) > 0:
                 rects = [
-                    Rectangle((s, -utr_height / 2), e - s, utr_height)
+                    Rectangle((s, y_center - utr_height / 2), e - s, utr_height)
                     for s, e in zip(utrs.Start, utrs.End, strict=False)
                 ]
                 ax.add_collection(PatchCollection(rects, facecolor=facecolor, edgecolor="black"))
 
-            # Plot CDS/exons, centered vertically at y=0
+            # Plot CDS/exons centered at y_center
             cds = gene_pr[gene_pr.Feature.astype(str).str.contains("CDS|exon")]
-            rects = [
-                Rectangle((s, -exon_height / 2), e - s, exon_height) for s, e in zip(cds.Start, cds.End, strict=False)
-            ]
-            ax.add_collection(PatchCollection(rects, facecolor=facecolor, edgecolor="black"))
+            if len(cds) > 0:
+                rects = [
+                    Rectangle((s, y_center - exon_height / 2), e - s, exon_height)
+                    for s, e in zip(cds.Start, cds.End, strict=False)
+                ]
+                ax.add_collection(PatchCollection(rects, facecolor=facecolor, edgecolor="black"))
 
-            # Place the gene name text, centered horizontally and at a fixed height
             ax.text(
                 (gs + ge) / 2,
-                0.8,
+                y_center + 0.75,
                 gene_name,
                 horizontalalignment="center",
-                fontsize=10,
+                fontsize=9,
                 fontstyle="italic",
                 fontweight="bold",
             )
 
-        # Set fixed y-limits suitable for a single track with labels
-        ax.set_ylim([-1.5, 1.5])
+        n_lanes = max(1, len(lane_ends))
+        ax.set_ylim([-(n_lanes - 1) * lane_spacing - 1.2, 1.5])
         ax.set_yticks([])
         sns.despine(ax=ax)
 
     def _plot_track_links(self, links, ax, color):
-        """Plot a links track with arcs."""
+        """Plot a links track with normalized arc colors matching the colorbar."""
         if ax is None:
             ax = plt.gca()
         palette = sns.color_palette(color, as_cmap=True)
+        vmin = float(links["cor"].min())
+        vmax = float(links["cor"].max())
+        norm = mpl.colors.Normalize(vmin=vmin, vmax=vmax if vmax > vmin else vmin + 1.0)
         for _, row in links.iterrows():
             center = (row["start"] + row["end"]) / 2
             width = abs(center - row["start"]) * 2
-            arc = Arc((center, 0), width, width, angle=0, theta1=180, theta2=360, lw=1.25, color=palette(row["cor"]))
+            arc = Arc(
+                (center, 0),
+                width,
+                width,
+                angle=0,
+                theta1=180,
+                theta2=360,
+                lw=1.25,
+                color=palette(norm(row["cor"])),
+            )
             ax.add_patch(arc)
         ax.set_ylim([min(-abs((links["end"] + links["start"]) / 2 - links["start"])) - 100, 0])
         ax.set_axis_off()
@@ -572,23 +631,6 @@ class GenomeViewer:
 
         logg.info(f"Added {len(new_motifs)} new motifs. Total motifs: {len(self.motifs)}.")
 
-        if target_organism:
-            import decoupler as dc
-
-            factor_df = pd.DataFrame([motif.name for motif in self.motifs], columns=["factor"])
-
-            trans_df = dc.op.translate(factor_df, "factor", target_organism, verbose=True)
-
-            if trans_df.shape[0] < factor_df.shape[0]:
-                logg.warning(
-                    f"{factor_df.shape[0] - trans_df.shape[0]} factors could not be translated to the target organism. "
-                )
-
-            for i, motif in enumerate(self.motifs[: trans_df.shape[0]]):
-                motif.name = trans_df.loc[i]["factor"]
-
-        logg.info(f"Added {len(self.motifs)} motifs for plotting.")
-
     def plot(
         self,
         region: str | None = None,
@@ -618,7 +660,9 @@ class GenomeViewer:
         motifs_per_row: int = 3,
         motif_facecolor: str = "#4daf4a",
         show_motif_logos: bool = True,
-        broder_linewidth: float = 1.0,
+        border_linewidth: float = 1.0,
+        broder_linewidth: float | None = None,
+        share_ylim: bool = True,
         context: str | None = None,
         default_context: dict | None = None,
         theme: str | None = "ticks",
@@ -633,6 +677,9 @@ class GenomeViewer:
         This is the final integrated version with support for coverage, peaks, links, genes,
         side plots, highlighting, and sequence motif tracks.
         """
+        if broder_linewidth is not None:
+            border_linewidth = broder_linewidth
+
         rc_params = _setup_rc_params(context, default_context, font_scale, theme)
         with mpl.rc_context(rc_params):
             # Step 1: Determine region and process inputs
@@ -761,70 +808,98 @@ class GenomeViewer:
             all_left_axes, all_right_axes = [], []
 
             # Coverage Tracks
-            for i, cluster_name in enumerate(_cluster_order):
-                if cluster_name not in coverages:
-                    continue
+            cov_axes = []
+            if collapsed:
                 ax_cov = fig.add_subplot(gs[plot_idx, 0])
                 all_left_axes.append(ax_cov)
+                cov_axes.append(ax_cov)
                 last_ax = ax_cov
                 ax_cov.set_xlim([start, end])
-                coverage = coverages[cluster_name]
-                self._plot_track_coverage(
-                    coverage,
-                    cluster_name,
-                    ax_cov,
-                    self.colors[cluster_name],
-                    y_font=y_font,
-                    min_coverage=min_coverage,
-                    rasterized=rasterize_coverage,
-                )
-
-                # Dynamic Sized Labels
-                ylim_min, ylim_max = ax_cov.get_ylim()
-                data_max = coverage.max()
-                rect_height = (data_max / ylim_max) if (ylim_max > 0 and data_max > 0) else 0
-                rect = Rectangle(
-                    (-0.1, 0),
-                    0.03,
-                    rect_height + 0.22,
-                    facecolor=self.colors[cluster_name],
-                    transform=ax_cov.transAxes,
-                    edgecolor="black",
-                    linewidth=0.5,
-                    clip_on=False,
-                )
-                ax_cov.add_patch(rect)
-                text_y_center = 0 + (rect_height / 2.0)
-                ax_cov.text(
-                    -0.12,
-                    text_y_center,
-                    cluster_name,
-                    transform=ax_cov.transAxes,
-                    ha="right",
-                    va="center",
-                    fontsize=y_font or 10,
-                )
-
-                ax_cov.set_ylabel("")
+                for cluster_name in _cluster_order:
+                    if cluster_name not in coverages:
+                        continue
+                    coverage = coverages[cluster_name]
+                    ax_cov.plot(
+                        coverage.index, coverage.values, color=self.colors[cluster_name], label=cluster_name, lw=1.2
+                    )
+                ax_cov.legend(loc="upper right", frameon=False, fontsize=y_font or 8)
+                ax_cov.set_ylabel("Coverage", fontsize=y_font or 9)
                 ax_cov.set_xticks([])
                 ax_cov.spines["bottom"].set_visible(False)
-
                 if side_genes:
-                    ax_side = fig.add_subplot(gs[plot_idx, 1])
-                    all_right_axes.append(ax_side)
-                    cluster_df = df_melt[df_melt[self.cluster] == cluster_name]
-                    self._plot_side_plot(
-                        cluster_df,
-                        ax_side,
-                        self.colors[cluster_name],
-                        side_plot_type,
-                        is_first=(i == 0),
-                        is_last=(i == len(_cluster_order) - 1),
-                        y_font=y_font,
-                        side_genes=side_genes,
-                        xlabel=side_xlabel if i == len(_cluster_order) - 1 else None,
-                    )
+                    fig.add_subplot(gs[plot_idx, 1]).set_axis_off()
                 plot_idx += 1
+            else:
+                active_clusters = [c for c in _cluster_order if c in coverages]
+                for i, cluster_name in enumerate(active_clusters):
+                    ax_cov = fig.add_subplot(gs[plot_idx, 0])
+                    all_left_axes.append(ax_cov)
+                    cov_axes.append(ax_cov)
+                    last_ax = ax_cov
+                    ax_cov.set_xlim([start, end])
+                    coverage = coverages[cluster_name]
+                    self._plot_track_coverage(
+                        coverage,
+                        cluster_name,
+                        ax_cov,
+                        self.colors[cluster_name],
+                        y_font=y_font,
+                        min_coverage=min_coverage,
+                        rasterized=rasterize_coverage,
+                    )
+
+                    # Dynamic Sized Labels
+                    ylim_min, ylim_max = ax_cov.get_ylim()
+                    data_max = coverage.max()
+                    rect_height = (data_max / ylim_max) if (ylim_max > 0 and data_max > 0) else 0
+                    rect = Rectangle(
+                        (-0.1, 0),
+                        0.03,
+                        min(1.0, rect_height + 0.15),
+                        facecolor=self.colors[cluster_name],
+                        transform=ax_cov.transAxes,
+                        edgecolor="black",
+                        linewidth=0.5,
+                        clip_on=False,
+                    )
+                    ax_cov.add_patch(rect)
+                    text_y_center = 0.5
+                    ax_cov.text(
+                        -0.12,
+                        text_y_center,
+                        cluster_name,
+                        transform=ax_cov.transAxes,
+                        ha="right",
+                        va="center",
+                        fontsize=y_font or 10,
+                    )
+
+                    ax_cov.set_ylabel("")
+                    ax_cov.set_xticks([])
+                    ax_cov.spines["bottom"].set_visible(False)
+
+                    if side_genes:
+                        ax_side = fig.add_subplot(gs[plot_idx, 1])
+                        all_right_axes.append(ax_side)
+                        cluster_df = df_melt[df_melt[self.cluster] == cluster_name]
+                        is_last_cov = i == len(active_clusters) - 1
+                        self._plot_side_plot(
+                            cluster_df,
+                            ax_side,
+                            self.colors[cluster_name],
+                            side_plot_type,
+                            is_first=(i == 0),
+                            is_last=is_last_cov,
+                            y_font=y_font,
+                            side_genes=side_genes,
+                            xlabel=side_xlabel if is_last_cov else None,
+                        )
+                    plot_idx += 1
+
+                if share_ylim and len(cov_axes) > 1:
+                    shared_max = max(ax_c.get_ylim()[1] for ax_c in cov_axes)
+                    for ax_c in cov_axes:
+                        ax_c.set_ylim(0, shared_max)
 
             # Peak Tracks
             if hasattr(self, "peaks") and not self.peaks.empty:
@@ -857,27 +932,45 @@ class GenomeViewer:
                         plot_idx += 1
 
             # Link Track
+            links_to_plot = pd.DataFrame()
             if self.links is not None and not self.links.empty:
                 # Filter links that overlap with the current viewing region
                 peaks_in_region = self.links[
-                    (self.links["start"] > start) & (self.links["end"] < end) & (self.links["chrom"] == chrom)
+                    (self.links["start"] >= start) & (self.links["end"] <= end) & (self.links["chrom"] == chrom)
                 ]
 
-                if anchor_gene is not None:
-                    links_by_gene = peaks_in_region[peaks_in_region["gene"] == anchor_gene]
-
-                    logg.info(links_by_gene)
-
-                    links_to_plot = pd.DataFrame(
-                        [
-                            np.repeat(gene_pos, len(links_by_gene["end"])),
-                            links_by_gene["end"].values,
-                            links_by_gene["cor"].values,
-                        ]
-                    ).T
-                    links_to_plot.columns = ["start", "end", "cor"]
-                else:
-                    logg.warning("TODO")
+                if not peaks_in_region.empty:
+                    if anchor_gene is not None:
+                        links_by_gene = peaks_in_region[peaks_in_region["gene"] == anchor_gene]
+                        if not links_by_gene.empty:
+                            peak_mid = (links_by_gene["start"].values + links_by_gene["end"].values) / 2.0
+                            links_to_plot = pd.DataFrame(
+                                {
+                                    "start": np.repeat(gene_pos, len(peak_mid)),
+                                    "end": peak_mid,
+                                    "cor": links_by_gene["cor"].values,
+                                }
+                            )
+                    else:
+                        # Region-mode fallback: connect peak midpoint to gene TSS/midpoint if present in genes_to_plot
+                        gene_mid_map = {}
+                        if not genes_to_plot.empty:
+                            gdf = genes_to_plot.df
+                            for gname, grp in gdf.groupby("gene_name"):
+                                gene_mid_map[gname] = float((grp["Start"].min() + grp["End"].max()) / 2.0)
+                        rows = []
+                        for _, row in peaks_in_region.iterrows():
+                            g_anchor = gene_mid_map.get(row.get("gene"))
+                            if g_anchor is not None:
+                                rows.append(
+                                    {
+                                        "start": g_anchor,
+                                        "end": float((row["start"] + row["end"]) / 2.0),
+                                        "cor": float(row["cor"]),
+                                    }
+                                )
+                        if rows:
+                            links_to_plot = pd.DataFrame(rows)
 
                 if not links_to_plot.empty:
                     logg.info(f"Plotting {len(links_to_plot)} links.")
@@ -956,33 +1049,27 @@ class GenomeViewer:
                         fig.add_subplot(gs[plot_idx, 1]).set_axis_off()
                     plot_idx += 1
 
-            if links_to_plot is not None and not links_to_plot.empty:
-                # Adjust subplot parameters to make space for the colorbar at the bottom
-                # This moves the bottom of the subplots up to 15% of the figure height
-                logg.debug("Adjusting layout for colorbar...")
-                plt.subplots_adjust(bottom=0.15)
+            fig.subplots_adjust(left=0.14, right=0.97, top=0.95, bottom=0.12)
 
-                # Add a new axis for the colorbar in figure coordinates [left, bottom, width, height]
+            if not links_to_plot.empty:
+                logg.debug("Adjusting layout for colorbar...")
                 import matplotlib.cm as cm
                 import matplotlib.colors as mcolors
 
                 vmin = links_to_plot["cor"].min()
                 vmax = links_to_plot["cor"].max()
-                norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
+                norm = mcolors.Normalize(vmin=vmin, vmax=vmax if vmax > vmin else vmin + 1.0)
                 mappable = cm.ScalarMappable(norm=norm, cmap=links_color)
                 ax_link_pos = ax_link.get_position()
-                # cax = fig.add_axes([0.03, 0.20, 0.10, 0.03]) # Positioned at bottom-left
-                cax = fig.add_axes([0.03, ax_link_pos.y0, 0.10, 0.03])
+                cax = fig.add_axes([0.14, max(0.03, ax_link_pos.y0 - 0.04), 0.14, 0.02])
                 cbar = fig.colorbar(mappable, cax=cax, orientation="horizontal")
-                cbar.set_label("Correlation", fontsize=y_font or 10)
+                cbar.set_label("Correlation", fontsize=y_font or 9)
                 cbar.ax.tick_params(labelsize=y_font or 8)
 
-            # Draw Borders
-            self._draw_border(fig, all_left_axes, linewidth=broder_linewidth)
+            # Draw Borders after final subplot positioning
+            self._draw_border(fig, all_left_axes, linewidth=border_linewidth)
             if side_genes:
-                self._draw_border(fig, all_right_axes, linewidth=broder_linewidth)
-
-            fig.tight_layout(pad=0.5, h_pad=3)
+                self._draw_border(fig, all_right_axes, linewidth=border_linewidth)
 
             savefig_or_show("coverage", save=save, show=show)
             if show is False:

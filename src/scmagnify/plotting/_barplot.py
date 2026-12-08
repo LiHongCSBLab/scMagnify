@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
+import numpy as np
 import seaborn as sns
 
 from scmagnify.plotting._utils import _format_title, _setup_rc_params, savefig_or_show
@@ -104,15 +105,28 @@ def barplot(
             dpi=dpi,
             sharex=sharex,
             sharey=sharey,
-            gridspec_kw={"wspace": wspace, "hspace": hspace} if wspace or hspace else None,
+            constrained_layout=not bool(wspace or hspace),
         )
-        axes = axes.flatten()
+        if wspace or hspace:
+            fig.subplots_adjust(wspace=wspace, hspace=hspace)
+        axes = np.atleast_1d(axes).flatten()
+
+        bar_edgecolor = kwargs.pop("bar_edgecolor", "gray")
+        bar_linewidth = kwargs.pop("bar_linewidth", 0.8)
 
         # Plot each regulon
         for i, regulon in enumerate(df.columns):
             ax = axes[i]
             df_sorted = df.sort_values(by=regulon, ascending=False).head(n_top)
-            sns.barplot(x=df_sorted[regulon], y=df_sorted.index, ax=ax, palette=cmap, **kwargs)
+            sns.barplot(
+                x=df_sorted[regulon],
+                y=df_sorted.index,
+                hue=df_sorted.index,
+                legend=False,
+                ax=ax,
+                palette=cmap,
+                **kwargs,
+            )
             ax.set_title(_format_title(regulon))
             ax.set_xlabel(xlabel if xlabel else regulon)
             ax.set_ylabel(ylabel if ylabel else "Gene")
@@ -120,8 +134,6 @@ def barplot(
             ax.set_yticks(ax.get_yticks())
             ax.set_yticklabels(ax.get_yticklabels(), fontstyle="normal")
 
-            bar_edgecolor = kwargs.get("bar_edgecolor", "gray")
-            bar_linewidth = kwargs.get("bar_linewidth", 0.8)
             for patch in ax.patches:
                 patch.set_edgecolor(bar_edgecolor)
                 patch.set_linewidth(bar_linewidth)
@@ -132,9 +144,7 @@ def barplot(
         for i in range(n_plots, nrows * ncols):
             axes[i].axis("off")
 
-        # Adjust layout
-        fig.tight_layout()
         # Save or show
-        savefig_or_show("barplot", save=save, show=show)
-        if (save and show) is False:
+        savefig_or_show("barplot", dpi=dpi, save=save, show=show)
+        if show is False:
             return fig, axes

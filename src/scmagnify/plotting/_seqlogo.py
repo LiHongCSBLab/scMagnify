@@ -8,9 +8,11 @@ from matplotlib.text import TextPath
 
 from scmagnify.tools._motif_scan import PFM
 
+__all__ = ["seqlogo"]
+
 # 1. Setup: Define paths and colors from your reference code
 # ----------------------------------------------------------------
-fp = FontProperties(family="Arial", weight="bold")
+fp = FontProperties(family="sans-serif", weight="bold")
 globscale = 1.35  # A global scaling factor for all letters
 
 # Pre-render each letter as a Path object.
@@ -30,7 +32,12 @@ def letterAt(letter, x, y, yscale=1, ax=None):
     """
     Draws a single letter at a given position, scaled by yscale.
     """
-    path = LETTERS[letter]
+    if ax is None:
+        ax = plt.gca()
+    letter_u = str(letter).upper()
+    if letter_u not in LETTERS:
+        return None
+    path = LETTERS[letter_u]
 
     # Create the transformation
     transform = (
@@ -40,10 +47,8 @@ def letterAt(letter, x, y, yscale=1, ax=None):
     )
 
     # Create a patch and apply the transformation
-    patch = PathPatch(path, lw=0, facecolor=COLOR_SCHEME[letter], transform=transform)
-
-    if ax is not None:
-        ax.add_patch(patch)
+    patch = PathPatch(path, lw=0, facecolor=COLOR_SCHEME[letter_u], transform=transform)
+    ax.add_patch(patch)
     return patch
 
 
@@ -59,6 +64,8 @@ def seqlogo(pfm: PFM | pd.DataFrame, data_type: str = "bits", ax: plt.Axes | Non
         df = pfm_to_df(pfm)
     elif isinstance(pfm, pd.DataFrame):
         df = pfm.copy()
+    else:
+        raise TypeError(f"Expected PFM or pd.DataFrame, got {type(pfm).__name__}.")
 
     if ax is None:
         fig, ax = plt.subplots(figsize=(df.shape[0] * 0.6, 3))
@@ -81,7 +88,7 @@ def seqlogo(pfm: PFM | pd.DataFrame, data_type: str = "bits", ax: plt.Axes | Non
         ax.set_ylim(0, 1.0)
 
     # --- Drawing Loop (Rewritten) ---
-    for pos, heights in height_df.iterrows():
+    for pos, (_, heights) in enumerate(height_df.iterrows()):
         sorted_chars = heights.sort_values().index
         y_offset = 0
         for char in sorted_chars:

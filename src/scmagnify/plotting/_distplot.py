@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import seaborn as sns
 
@@ -80,6 +81,9 @@ def distplot(
     with mpl.rc_context(rc_params):
         # Determine the number of rows and columns for subplots
         n_plots = len(data_dict)
+        if n_plots == 0:
+            return None
+        ncols = min(ncols, n_plots)
         nrows = (n_plots - 1) // ncols + 1
 
         # Create the figure and axes
@@ -90,10 +94,11 @@ def distplot(
             dpi=dpi,
             sharex=sharex,
             sharey=sharey,
-            gridspec_kw={"wspace": wspace, "hspace": hspace} if wspace or hspace else None,
-            constrained_layout=True,
+            constrained_layout=not bool(wspace or hspace),
         )
-        axes = axes.flatten()
+        if wspace or hspace:
+            fig.subplots_adjust(wspace=wspace, hspace=hspace)
+        axes = np.atleast_1d(axes).flatten()
 
         # Iterate over each parameter and plot its distribution
         for i, (param, values) in enumerate(data_dict.items()):
@@ -108,21 +113,19 @@ def distplot(
             )
             # Add threshold line
             if param in thresholds:
-                ax.axvline(
-                    thresholds[param], color="red", linestyle="--", label=f"Threshold = {thresholds[param] :.2f}"
-                )
+                ax.axvline(thresholds[param], color="red", linestyle="--", label=f"Threshold = {thresholds[param]:.2f}")
+                ax.legend(frameon=False)
 
             # Set titles and labels
             ax.set_title(f"Distribution of {param}")
             ax.set_xlabel(param)
             ax.set_ylabel("Frequency")
-            ax.legend()
 
         # Hide unused subplots
-        for j in range(i + 1, len(axes)):
+        for j in range(n_plots, len(axes)):
             axes[j].axis("off")
 
-        # Show the plot
-        savefig_or_show("distplot", save=False, show=True)
-        if (save and show) is False:
+        # Save or show the plot
+        savefig_or_show("distplot", dpi=dpi, save=save, show=show)
+        if show is False:
             return fig, axes

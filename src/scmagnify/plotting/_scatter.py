@@ -254,7 +254,7 @@ def scatter(
             multikey = y if len(y) > 1 else layer if len(layer) > 1 else None
 
             if multikey is not None:
-                for i in multikey:
+                for i in range(len(multikey)):
                     ax = scatter(
                         adata,
                         x=x,
@@ -278,7 +278,7 @@ def scatter(
                     multikey = [key.replace("Mu", "unspliced") for key in multikey]
                     ax.legend(multikey, fontsize=legend_fontsize, loc=legend_loc)
 
-                savefig_or_show(dpi=dpi, save=save, show=show)
+                savefig_or_show("scatter", dpi=dpi, save=save, show=show)
                 if show is False:
                     return ax
 
@@ -488,7 +488,7 @@ def scatter(
 
             if normalize_data:
                 x = (x - np.nanmin(x)) / (np.nanmax(x) - np.nanmin(x))
-                y = (y - np.nanmin(x)) / (np.nanmax(y) - np.nanmin(y))
+                y = (y - np.nanmin(y)) / (np.nanmax(y) - np.nanmin(y))
 
             if not isinstance(c, str):
                 c = np.ravel(c) if len(np.ravel(c)) == len(x) else c

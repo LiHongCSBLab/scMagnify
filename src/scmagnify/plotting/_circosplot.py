@@ -9,7 +9,7 @@ from scipy.cluster.hierarchy import leaves_list, linkage
 
 from scmagnify import logging as logg
 from scmagnify.plotting._utils import savefig_or_show
-from scmagnify.utils import _edge_to_matrix, _get_data_modal, d
+from scmagnify.utils import _get_data_modal, d
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -124,7 +124,7 @@ def circosplot(
         "rect_kws": {"ec": "white", "lw": 1},
     }
     default_heatmap_kws1 = {
-        "vmin": -1,
+        "vmin": 0,
         "vmax": 1,
         "cmap": "Reds",
         "show_value": False,
@@ -164,9 +164,6 @@ def circosplot(
     # Extract scores (from modal adata.varm)
     if score_key not in adata.varm:
         raise KeyError(f"Key '{score_key}' not found in `adata.varm`.")
-    # Extract network (from root data.uns)
-    if network_key not in data.uns:
-        raise KeyError(f"Key '{network_key}' not found in `data.uns`.")
 
     tucker_decomp = data.uns[regfactor_key]
     lag_df = tucker_decomp[lag_key].copy()
@@ -178,14 +175,8 @@ def circosplot(
     tf_df_filtered = tf_df.loc[tf_sorted][:top_tfs]
     score_df_filtered = score_df.loc[tf_sorted][:top_tfs]
 
-    # Extract binarized network and convert to matrix (from root data)
-    edges = data.uns[network_key].loc[:, ["TF", "Target", "score"]]
-    tf_names = edges["TF"].unique()
-    tg_names = edges["Target"].unique()
-    matrix = _edge_to_matrix(edges, rownames=tf_names, colnames=tg_names)
-
     # Initialize Circos sectors
-    sectors = {"Lag": len(lag_df), "TF": top_tfs}
+    sectors = {"Lag": len(lag_df), "TF": len(tf_df_filtered)}
     circos = Circos(sectors, **default_circos_kws, **kwargs)
 
     # ------------
@@ -205,9 +196,10 @@ def circosplot(
     track1.yticks(y, ylabels, label_size=default_label_kws["label_size"] - 3)
 
     # Track 2: Arrow plot for TF
-    track2 = sector.add_track((45, 55))
-    track2.arrow(0, len(lag_df), head_length=4, shaft_ratio=1.0, fc="#F3C9AF", ec="gray", lw=0.5)
-    track2.text("Lag", 2.5, size=12)
+    track2 = sector.add_track(default_track_kws["track2_radius"])
+    head_len = min(4.0, max(0.5, len(lag_df) * 0.4))
+    track2.arrow(0, len(lag_df), head_length=head_len, shaft_ratio=1.0, fc="#F3C9AF", ec="gray", lw=0.5)
+    track2.text("Lag", len(lag_df) / 2.0, size=12)
 
     # ------------
     # Sector: TF
@@ -219,7 +211,7 @@ def circosplot(
     # Track 1: Heatmap for TF (clustered)
     track1 = sector.add_track(default_track_kws["track1_radius"])
     data_tf = tf_df_filtered.values.T
-    if cluster:
+    if cluster and len(tf_df_filtered) >= 2:
         Z = linkage(data_tf.T, method="average")
         order = leaves_list(Z)
         data_tf = data_tf[:, order]
@@ -239,7 +231,7 @@ def circosplot(
 
     # Track 2: Bar plot for degree centrality
     track2 = sector.add_track(default_track_kws["track2_radius"])
-    y = score_df_filtered[sort_key][order]
+    y = score_df_filtered[sort_key].iloc[order]
     track2.bar(x, y, **default_bar_kws)
 
     # # Add network links
@@ -261,13 +253,23 @@ def circosplot(
     #                 if i == 1:
     #                     circos.link(("TF", tf_x + 0.5, tf_x + 0.5), ("TF", idx + 0.5, idx + 0.5), color="red", lw=2, alpha=1)
 
-    # Add colorbars
+    # Add colorbars inside figure canvas bounds
     if colorbar:
         circos.colorbar(
-            bounds=(1.1, 0.25, 0.2, 0.02), vmin=-1, vmax=1, cmap="Reds", label="Lag", orientation="horizontal"
+            bounds=(0.80, 0.12, 0.16, 0.02),
+            vmin=default_heatmap_kws1["vmin"],
+            vmax=default_heatmap_kws1["vmax"],
+            cmap=default_heatmap_kws1["cmap"],
+            label="Lag",
+            orientation="horizontal",
         )
         circos.colorbar(
-            bounds=(1.1, 0.1, 0.2, 0.02), vmin=-1, vmax=1, cmap="RdBu_r", label="TF", orientation="horizontal"
+            bounds=(0.80, 0.04, 0.16, 0.02),
+            vmin=default_heatmap_kws2["vmin"],
+            vmax=default_heatmap_kws2["vmax"],
+            cmap=default_heatmap_kws2["cmap"],
+            label="TF",
+            orientation="horizontal",
         )
 
     # Plot and save
@@ -282,6 +284,7 @@ def circosplot(
 
             # Get colors (from root data.obs)
             cell_colors = "gray"  # Default
+            color_map = None
             if color_key is not None:
                 if color_key not in adata.obs:
                     logg.warning(f"Color key '{color_key}' not found in data.obs. Using default color.")
@@ -327,7 +330,8 @@ def circosplot(
             # Add axes and plot
             ax_center = fig.add_axes(center_axes_rect)
             ax_center.scatter(emb[:, 0], emb[:, 1], c=cell_colors, **default_scatter_kws)
-            ax_center.set_title(f"{color_key}", fontsize=12)
+            if color_key is not None:
+                ax_center.set_title(f"{color_key}", fontsize=12)
             # legend
             if color_key is not None and color_map is not None:
                 handles = [
@@ -337,10 +341,10 @@ def circosplot(
                 ax_center.legend(
                     handles=handles,
                     title=color_key,
-                    loc="lower right",
+                    loc="upper left",
                     fontsize=8,
-                    title_fontsize=0,
-                    bbox_to_anchor=(1.00, -0.25),
+                    frameon=False,
+                    bbox_to_anchor=(0.0, -0.05),
                 )
 
             ax_center.set_axis_off()
@@ -349,3 +353,5 @@ def circosplot(
     plt.rcParams.update(initial_rc_params)
 
     savefig_or_show("circosplot", show=show, save=save)
+    if show is False:
+        return fig

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import matplotlib as mpl
@@ -119,9 +120,10 @@ def test_association(
 
         # Calculate mean expression
         df["expr"] = np.mean(X, axis=1)
-        df["-log10(fdr)"] = -np.log10(df["fdr"])
-        y_max = df.loc[df["-log10(fdr)"] != np.inf, "-log10(fdr)"].max()
-        df["-log10(fdr)"] = df["-log10(fdr)"].replace(np.inf, y_max + 1)
+        fdr_clipped = np.clip(df["fdr"].to_numpy(dtype=float), 1e-300, None)
+        df["-log10(fdr)"] = -np.log10(fdr_clipped)
+        finite_y = df.loc[np.isfinite(df["-log10(fdr)"]), "-log10(fdr)"]
+        y_max = float(finite_y.max()) if not finite_y.empty else 1.0
 
         # Set significance
         if "significant_genes" in adata.var:
@@ -134,32 +136,34 @@ def test_association(
         df_nonsig = df[~df["sig"]]
         df_sig = df[df["sig"]]
 
-        # Plot significant genes
-        sns.scatterplot(
-            data=df_sig,
-            x="A",
-            y="-log10(fdr)",
-            hue="expr",
-            palette=default_scatter_kws["palette"],
-            ax=ax,
-            alpha=default_scatter_kws["alpha"],
-            linewidth=default_scatter_kws["linewidth"],
-            zorder=0,
-            rasterized=default_scatter_kws["rasterized"],
-        )
+        # Plot non-significant genes underneath significant ones
+        if not df_nonsig.empty:
+            sns.scatterplot(
+                data=df_nonsig,
+                x="A",
+                y="-log10(fdr)",
+                color="gray",
+                ax=ax,
+                alpha=0.6,
+                linewidth=0,
+                zorder=1,
+                rasterized=default_scatter_kws["rasterized"],
+            )
 
-        # Plot non-significant genes
-        sns.scatterplot(
-            data=df_nonsig,
-            x="A",
-            y="-log10(fdr)",
-            color="gray",
-            ax=ax,
-            alpha=0.8,
-            linewidth=0,
-            zorder=1,
-            rasterized=default_scatter_kws["rasterized"],
-        )
+        # Plot significant genes on top
+        if not df_sig.empty:
+            sns.scatterplot(
+                data=df_sig,
+                x="A",
+                y="-log10(fdr)",
+                hue="expr",
+                palette=default_scatter_kws["palette"],
+                ax=ax,
+                alpha=default_scatter_kws["alpha"],
+                linewidth=default_scatter_kws["linewidth"],
+                zorder=2,
+                rasterized=default_scatter_kws["rasterized"],
+            )
 
         # Add gene annotations
         if selected_genes is not None:
@@ -172,9 +176,10 @@ def test_association(
                 logg.warning("No valid genes provided for annotation. Skipping gene labels.")
             else:
                 texts = []
+                point_xs = []
+                point_ys = []
                 for gene in valid_genes:
-                    if gene in df.index:  # Only annotate significant genes
-                        index = df.index.get_loc(gene)
+                    if gene in df.index:
                         x_value = df.loc[gene, "A"]
                         y_value = df.loc[gene, "-log10(fdr)"]
                         label_x = x_value + 0.05 * (df["A"].max() - df["A"].min())
@@ -189,8 +194,16 @@ def test_association(
                             bbox={"facecolor": "white", "edgecolor": "black", "boxstyle": "round,pad=0.5", "alpha": 1},
                         )
                         texts.append(text)
-                        ax.plot([x_value, label_x], [y_value, label_y], color="black", linestyle="--", linewidth=1)
-                adjust_text(texts, ax=ax)
+                        point_xs.append(x_value)
+                        point_ys.append(y_value)
+                if texts:
+                    adjust_text(
+                        texts,
+                        x=point_xs,
+                        y=point_ys,
+                        ax=ax,
+                        arrowprops=dict(arrowstyle="-", color="black", lw=0.8, ls="--"),
+                    )
 
         # Set axis labels and limits
         ax.set_xlabel("Amplitude (A)")
@@ -198,20 +211,25 @@ def test_association(
         ax.axhline(-np.log10(fdr_cutoff), color="black", linestyle="--")
         ax.axvline(A_cutoff, color="black", linestyle="--")
         ax.set_ylim(0, y_max + 5)
-        ax.get_legend().remove()
+        leg = ax.get_legend()
+        if leg is not None:
+            leg.remove()
 
         # Add colorbar
-        norm = plt.Normalize(df_sig["expr"].min(), df_sig["expr"].max())
-        sm = plt.cm.ScalarMappable(cmap=default_scatter_kws["palette"], norm=norm)
-        sm.set_array([])
-        plt.colorbar(sm, ax=ax, **default_colorbar_kws)
+        if not df_sig.empty:
+            vmin = float(df_sig["expr"].min())
+            vmax = float(df_sig["expr"].max())
+            norm = plt.Normalize(vmin, vmax if vmax > vmin else vmin + 1.0)
+            sm = plt.cm.ScalarMappable(cmap=default_scatter_kws["palette"], norm=norm)
+            sm.set_array([])
+            plt.colorbar(sm, ax=ax, **default_colorbar_kws)
 
         # Add pie chart
         n_sig = np.sum(df["sig"])
         n_total = len(df)
         n_nonsig = n_total - n_sig
 
-        if tf_list is None:
+        if tf_list is None and settings.tf_file is not None and os.path.exists(settings.tf_file):
             tf_list = pd.read_csv(settings.tf_file, header=None).values.flatten()
 
         if tf_list is not None:
@@ -235,19 +253,20 @@ def test_association(
             wedgeprops=default_pie_kws["wedgeprops"],
             textprops=default_pie_kws["textprops"],
         )
-        pie_ax.pie(
-            [n_sig_tf, n_sig_nontf],
-            colors=default_pie_kws["tf_colors"],
-            radius=0.7,
-            startangle=90,
-            wedgeprops=default_pie_kws["wedgeprops"],
-            textprops=default_pie_kws["textprops"],
-        )
+        if n_sig > 0:
+            pie_ax.pie(
+                [n_sig_tf, n_sig_nontf],
+                colors=default_pie_kws["tf_colors"],
+                radius=0.7,
+                startangle=90,
+                wedgeprops=default_pie_kws["wedgeprops"],
+                textprops=default_pie_kws["textprops"],
+            )
         pie_ax.set_title(
             f"Significant Genes: {n_sig}\n({n_sig_tf} TFs, {n_sig_nontf} Non-TFs)", fontsize=10 * font_scale
         )
 
         # Save or show
         savefig_or_show("test_assoc", save=save, show=show)
-        if (save and show) is False:
+        if show is False:
             return fig

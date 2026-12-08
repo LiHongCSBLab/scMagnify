@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from collections import abc
 from typing import TYPE_CHECKING
@@ -114,13 +115,15 @@ def is_categorical(data, c=None) -> bool:
     -------
         bool: True if the data or the specified column is categorical, False otherwise.
     """
-    from pandas.api.types import is_categorical_dtype as cat
+
+    def _is_cat(obj):
+        return isinstance(getattr(obj, "dtype", obj), pd.CategoricalDtype)
 
     if c is None:
-        return cat(data)  # if data is categorical/array
+        return _is_cat(data)  # if data is categorical/array
     if not is_view(data):  # if data is anndata view
         strings_to_categoricals(data)
-    return isinstance(c, str) and c in data.obs.keys() and cat(data.obs[c])
+    return isinstance(c, str) and c in data.obs.keys() and _is_cat(data.obs[c])
 
 
 def is_int(key) -> bool:
@@ -1620,6 +1623,10 @@ def _setup_rc_params(context: str | None, default_context: dict | None, font_sca
         for key in FONT_SCALE_KEYS:
             if key in rc_params:
                 rc_params[key] *= font_scale
+    rc_params.setdefault("pdf.fonttype", 42)
+    rc_params.setdefault("ps.fonttype", 42)
+    rc_params.setdefault("svg.fonttype", "none")
+    rc_params.setdefault("font.sans-serif", ["Arial", "Helvetica", "DejaVu Sans"])
     logg.debug(f"Plotting with rc_params: {rc_params}")
     return rc_params
 
@@ -1749,7 +1756,7 @@ def savefig_or_show(
             for try_ext in [".svg", ".pdf", ".png"]:
                 if save.endswith(try_ext):
                     ext = try_ext[1:]
-                    save = save.replace(try_ext, "")
+                    save = save.removesuffix(try_ext)
                     break
         # Append the writekey if provided
         if "/" in save:
@@ -1785,10 +1792,16 @@ def savefig_or_show(
         if ext is None:
             ext = settings.file_format_figs
 
+        writekey = writekey or "figure"
+
         # Construct the filepath
         filename = f"{settings.figures_dir}/{writekey}.{ext}"
         if "/" in writekey:
             filename = f"{writekey}.{ext}"
+
+        parent_dir = os.path.dirname(filename)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
 
         # try:
         #     # Save the figure with the specified extension
@@ -2034,6 +2047,8 @@ def _label_features(
     }
     text_defaults.update(kwargs)
 
+    point_xs = []
+    point_ys = []
     for label in labels_to_plot:
         if label in x_coords.index and label in y_coords.index:
             # Point coordinates
@@ -2044,11 +2059,18 @@ def _label_features(
             label_x = x_point + x_offset_base * x_range
             label_y = y_point + y_offset_base * y_range
 
-            # Add text and connector line
+            # Add text; connectors will be drawn dynamically by adjust_text
             text = ax.text(label_x, label_y, f"{label}", **text_defaults)
             texts.append(text)
-            ax.plot([x_point, label_x], [y_point, label_y], color="black", linestyle="--", linewidth=1)
+            point_xs.append(x_point)
+            point_ys.append(y_point)
 
-    # Adjust text to avoid overlaps
+    # Adjust text to avoid overlaps with attached connectors
     if texts:
-        adjust_text(texts, ax=ax)
+        adjust_text(
+            texts,
+            x=point_xs,
+            y=point_ys,
+            ax=ax,
+            arrowprops=dict(arrowstyle="-", color="black", lw=0.8, ls="--"),
+        )

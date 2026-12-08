@@ -1,13 +1,14 @@
 from collections.abc import Mapping, Sequence
 
-from matplotlib import cm, colors
+import matplotlib.pyplot as plt
+from matplotlib import colors
 
 """Color palettes in addition to matplotlib's palettes."""
 
 
 # Colorblindness adjusted vega_10
 # See https://github.com/theislab/scanpy/issues/387
-vega_10 = list(map(colors.to_hex, cm.tab10.colors))
+vega_10 = list(map(colors.to_hex, plt.get_cmap("tab10").colors))
 vega_10_scanpy = vega_10.copy()
 vega_10_scanpy[2] = "#279e68"  # green
 vega_10_scanpy[4] = "#aa40fc"  # purple
@@ -15,7 +16,7 @@ vega_10_scanpy[8] = "#b5bd61"  # kakhi
 
 # default matplotlib 2.0 palette
 # see 'category20' on https://github.com/vega/vega/wiki/Scales#scale-range-literals
-vega_20 = list(map(colors.to_hex, cm.tab20.colors))
+vega_20 = list(map(colors.to_hex, plt.get_cmap("tab20").colors))
 
 # reorderd, some removed, some added
 vega_20_scanpy = [
@@ -89,6 +90,7 @@ def _plot_color_cylce(clists: Mapping[str, Sequence[str]]):
     from matplotlib.colors import BoundaryNorm, ListedColormap
 
     fig, axes = plt.subplots(nrows=len(clists))
+    axes = np.atleast_1d(axes).flatten()
     fig.subplots_adjust(top=0.95, bottom=0.01, left=0.3, right=0.99)
     axes[0].set_title("Color Maps/Cycles", fontsize=14)
 
