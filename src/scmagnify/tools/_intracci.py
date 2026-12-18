@@ -11,6 +11,7 @@ from statsmodels.stats.multitest import multipletests
 
 import scmagnify as scm
 from scmagnify import logging as logg
+from scmagnify.settings import settings
 from scmagnify.utils import _get_data_modal, _get_X
 
 if TYPE_CHECKING:
@@ -18,7 +19,14 @@ if TYPE_CHECKING:
     from mudata import MuData
 
 __all__ = ["infer_signal_pairs"]
-RTF_NET_DIR = os.path.join(os.path.dirname(scm.__file__), "data", "rtf_nets")
+
+
+def _get_rtf_net_dir() -> str:
+    """Resolve RTF prior network directory from scm_data cache or package fallback."""
+    if settings.scm_data and os.path.isdir(os.path.join(settings.scm_data, "rtf_nets")):
+        return os.path.join(settings.scm_data, "rtf_nets")
+    return os.path.join(os.path.dirname(scm.__file__), "data", "rtf_nets")
+
 
 # ==============================================================================
 # Helper functions
@@ -126,9 +134,14 @@ def infer_signal_pairs(
             logg.info(f"Loading RTF prior network from file: {rtf_prior_net}")
             rtf_net = pd.read_csv(rtf_prior_net)
         else:
-            default_net_path = os.path.join(RTF_NET_DIR, "combined_RTF.parquet")
+            rtf_net_dir = _get_rtf_net_dir()
+            default_net_path = os.path.join(rtf_net_dir, "combined_RTF.parquet")
             if not os.path.exists(default_net_path):
-                raise FileNotFoundError(f"Default RTF network file not found at {default_net_path}")
+                raise FileNotFoundError(
+                    "Default RTF network file not found at "
+                    f"{default_net_path}. Set SCMAGNIFY_DATA to a cache containing "
+                    "scm_data/rtf_nets/combined_RTF.parquet or pass a valid file path."
+                )
 
             logg.info(f"Loading built-in RTF network: '{rtf_prior_net}'")
             rtf_net_base = pd.read_parquet(default_net_path)

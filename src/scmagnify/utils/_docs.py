@@ -105,7 +105,8 @@ standard_scale
 
 _normalize = """\
 normalize
-    Normalize values before plotting."""
+    Normalization per curve. ``True``/``'minmax'`` scales each curve to [0, 1];
+    ``'zscore'`` standardizes each curve; ``False`` disables normalization."""
 
 _normalize_data = """\
 normalize_data

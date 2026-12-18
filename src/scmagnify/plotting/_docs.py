@@ -97,7 +97,7 @@ DOC = {
     "n_deg": "n_deg: int | None\n    Polynomial degree for polyfit smoothing.",
     "n_bins": "n_bins: int | None\n    Number of bins used when aggregating/plotting distributions.",
     "standard_scale": "standard_scale: {{0,1,None}}\n    Standardize features over variables (0) or observations (1).",
-    "normalize": "normalize: bool | None\n    Normalize values before plotting.",
+    "normalize": "normalize: bool | {'minmax', 'zscore'}\n    Normalization per curve. True/'minmax' scales to [0,1]; 'zscore' standardizes; False disables.",
     "normalize_data": "normalize_data: bool | None\n    Normalize x/y to [0,1] for plotting (scatter).",
     # Ordering / sorting
     "sort": "sort: bool | None\n    Sort rows/columns according to cluster/order.",
