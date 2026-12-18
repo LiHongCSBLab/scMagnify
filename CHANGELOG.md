@@ -10,6 +10,26 @@ and this project adheres to [Semantic Versioning][].
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+### Added
+
+- New plotting APIs exported in `scmagnify.plotting`: `intracciplot`, `regfactor_overview`, `enrichment_dotplot`, and `seqlogo`, along with expanded plotting unit tests (`tests/test_plotting.py`).
+- Sparse-edge `MSNGC` implementation in `scmagnify.models` and expanded unit tests for models, tools, and utilities (`tests/test_models.py`, `tests/test_tools.py`, `tests/test_utils.py`).
+
+### Changed
+
+- Optimized `MAGNI` training and inference pipelines and vectorized GRN edge/matrix conversions across `scmagnify.models`, `GRNMuData`, and `scmagnify.utils`.
+- Vectorized peak-gene correlation (`_peak_gene_corr.py`), motif scanning (`_motif_scan.py`), and basal GRN construction (`_basal_grn.py`) in `scmagnify.tools`.
+- Unified publication-ready export styling across plotting modules and clarified `normalize` (`bool | {'minmax', 'zscore'}`) docstrings in `scmagnify.plotting._docs` and `scmagnify.utils._docs`.
+- Relaxed remaining upper-bound dependency caps (`numpy`, `ipython`, `pyarrow`, `pycirclize`) in `pyproject.toml`.
+
+### Fixed
+
+- Resolved legend/label overlaps and rendering bugs across 16 plotting modules (`_genome_viewer`, `_grn_visualizer`, `_trendplot`, `_test_assoc`, `_cell_state_select`, `_heatmap`, `_circosplot`, `_barplot`, `_distplot`, `_dumbbellplot`, `_palettes`, `_rankplot`, `_scatter`, `_seqlogo`, `_stripplot`, `_utils`).
+- Fixed bugs in `test_association`, `metacell`, and `RegDecomp` tensor decomposition (`scmagnify.tools`).
+- Resolved default RTF prior network path in `infer_signal_pairs` (`_intracci.py`) to check `settings.scm_data/rtf_nets` before falling back to the package data directory.
+
 ## [0.2.0] - 2026-11-27
 
 ### Added
@@ -61,7 +81,8 @@ and this project adheres to [Semantic Versioning][].
 - `scmagnify.plotting` (`pl`) for GRN visualization, trend plots, heatmaps, circos plots, genome viewer, and rank/bar/strip/distribution plots.
 - `scmagnify.datasets` with Pooch-based dataset fetching.
 
-[unreleased]: https://github.com/LiHongCSBLab/scMagnify/compare/v0.2.0...HEAD
+[unreleased]: https://github.com/LiHongCSBLab/scMagnify/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/LiHongCSBLab/scMagnify/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/LiHongCSBLab/scMagnify/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/LiHongCSBLab/scMagnify/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/LiHongCSBLab/scMagnify/releases/tag/v0.1.0
